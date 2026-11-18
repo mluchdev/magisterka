@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).parent.parent))  # flat modules in src/
-from common import DATA
+from common import DATA, SPLITS
 from data.observer_data import OBS_DIR, read_index
 
 OUT = DATA / "figures"
@@ -110,5 +110,7 @@ def main(split):
     print(num.filter(regex="mean$").round(3).T.to_string())
 
 
-if __name__ == "__main__":
-    main(sys.argv[1] if len(sys.argv) > 1 else "test")
+if __name__ == "__main__":  # every split that has observer output
+    for split in SPLITS:
+        if (DATA / "observer" / f"{split}_index.csv").exists():
+            main(split)

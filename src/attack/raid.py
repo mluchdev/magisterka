@@ -1,7 +1,9 @@
+import gzip
 import itertools
 import json
 import random
 import re
+import shutil
 import sys
 from functools import cache
 from pathlib import Path
@@ -17,10 +19,15 @@ from data_generation.openturingbench import load_otb
 # Ports of RAID's attacks (github.com/liamdugan/raid, generation/adversarial/attackers): same rates, RNG use and logic,
 # except: insert_paragraphs keeps the original text, glue is ours, synonym uses ModernBERT instead of bert-base-cased.
 # Every attack is a function (text, rate) -> (attacked text, number of edits); rate = fraction of the candidates to edit.
+SPLIT = "test"
+N_TEXTS = 40  # random sample of the machine texts (seed 0); None = all of them
+ATTACK_NAMES = None  # list of ATTACKS keys to run; None = all
 ATTACK_DIR = DATA / "attacks"
 RESOURCE_DIR = ATTACK_DIR / "resources"
 US_TO_UK_URL = "https://raw.githubusercontent.com/hyperreality/American-British-English-Translator/master/data/american_spellings.json"
 MISSPELLINGS_URL = "https://raw.githubusercontent.com/liamdugan/raid/main/generation/adversarial/attackers/resources/misspelling3.json"
+NLTK_RESOURCES = {"punkt_tab": "tokenizers", "averaged_perceptron_tagger_eng": "taggers", "stopwords": "corpora"}  # name: nltk_data folder
+FASTTEXT_URL = "https://dl.fbaipublicfiles.com/fasttext/vectors-crawl/cc.en.300.bin.gz"
 
 
 @cache
@@ -33,12 +40,25 @@ def download_json(url):
     return json.loads(path.read_text())
 
 
+def download_fasttext() -> Path:
+    """fastText English word vectors (4.5 GB download, 7 GB unpacked), downloaded once into data/attacks/resources."""
+    path = RESOURCE_DIR / "cc.en.300.bin"
+    if not path.exists():
+        RESOURCE_DIR.mkdir(parents=True, exist_ok=True)
+        print("downloading", FASTTEXT_URL, "(4.5 GB)", flush=True)
+        with requests.get(FASTTEXT_URL, stream=True, timeout=60) as response, open(path.with_suffix(".tmp"), "wb") as file:
+            shutil.copyfileobj(gzip.GzipFile(fileobj=response.raw), file, 1 << 24)  # unpacked while downloading
+        path.with_suffix(".tmp").rename(path)  # a stopped download never leaves a half file under the real name
+    return path
+
+
 @cache
 def nltk_tools():
     """nltk module, sentence splitter (Punkt, as RAID), word tokenizer."""
     import nltk
-    for resource in ("punkt_tab", "averaged_perceptron_tagger_eng", "stopwords"):
-        nltk.download(resource, quiet=True)
+    for resource, folder in NLTK_RESOURCES.items():  # only missing ones: no network needed once they are there
+        if not any((Path(directory) / folder / resource).exists() for directory in nltk.data.path):
+            nltk.download(resource, quiet=True, raise_on_error=True)
     return nltk, nltk.tokenize.PunktTokenizer("english"), nltk.tokenize.NLTKWordTokenizer()
 
 
@@ -175,7 +195,7 @@ def synonym_models():
     from transformers import pipeline
     nltk = nltk_tools()[0]
     fill_mask = pipeline("fill-mask", model="answerdotai/ModernBERT-base", device=0)
-    word_vectors = fasttext.load_model(str(RESOURCE_DIR / "cc.en.300.bin"))
+    word_vectors = fasttext.load_model(str(download_fasttext()))
     return fill_mask, word_vectors, nltk.tag.PerceptronTagger(), set(nltk.corpus.stopwords.words("english"))
 
 
@@ -183,18 +203,20 @@ def cosine(a, b):
     return a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12)
 
 
-def synonym(text, rate, top_k=20, min_prob=0.0025, min_cos=0.5, bert_window=40, pos_window=8):
+def synonym(text, rate, top_k=20, min_prob=0.0025, min_cos=0.5, bert_window=40, max_chars=200, pos_window=8):
     """Swap rate * (number of words) words for a synonym. For every word (alphabetic, not a stopword):
-    mask it (ModernBERT sees bert_window pieces = 20 words on each side) and take ModernBERT's top_k guesses; keep a
-    guess if it is alphabetic, differs from the word, has the same POS tag (NLTK, pos_window pieces each side),
-    fastText cosine to the word >= min_cos and ModernBERT probability >= min_prob; the most probable kept guess is the
+    mask it (ModernBERT sees bert_window pieces = 20 words on each side, at most max_chars characters per side) and take
+    ModernBERT's top_k guesses; keep a guess if it is alphabetic, differs from the word, has the same POS tag (NLTK,
+    pos_window pieces each side), fastText cosine to the word >= min_cos and ModernBERT probability >= min_prob; the most probable kept guess is the
     word's swap. Then the swaps with the highest probability are applied."""
     fill_mask, word_vectors, tagger, stopwords = synonym_models()
     word_spans, pieces = split_words(text)
     pos_tags = [tag for _, tag in tagger.tag([text[s:e] for s, e in word_spans])]  # one per word = per even piece
     targets = [(i, tag) for i, tag in zip(range(0, len(pieces), 2), pos_tags) if pieces[i].isalpha() and pieces[i].lower() not in stopwords]
-    masked_texts = ["".join(pieces[max(0, i - bert_window):i] + [fill_mask.tokenizer.mask_token] + pieces[i + 1:i + bert_window])
-                    for i, _ in targets]
+    # max_chars: NLTK keeps a Chinese/Burmese sentence or "sooo...o" as one word, whose context reached ~2000 tokens and a
+    # batch of 32 then needed 11 GB for ModernBERT's logits; English contexts are shorter (99.9% <= 163 chars per side).
+    masked_texts = ["".join(pieces[max(0, i - bert_window):i])[-max_chars:] + fill_mask.tokenizer.mask_token
+                    + "".join(pieces[i + 1:i + bert_window])[:max_chars] for i, _ in targets]
     guesses = fill_mask(masked_texts, top_k=top_k, batch_size=32) if masked_texts else []
     if len(masked_texts) == 1:  # the pipeline drops the outer list for a single input
         guesses = [guesses]
@@ -228,24 +250,23 @@ ATTACKS = {  # name -> (function, rate as in RAID's get_attack); "none" = the sa
 }
 
 
-def main(split, attack_names, n_texts=None):
-    """Attack the machine texts of load_otb(split) (all, or a random sample of n_texts, seed 0) with seed 42 per attack
-    like RAID's pipeline; write data/attacks/<split>_<attack>.jsonl with text_id, url, model, text, n_edits."""
-    texts = [item for item in load_otb(split) if item[2] == 1]  # item = (url, text, label, model), label 1 = machine
-    texts = random.Random(0).sample(texts, n_texts) if n_texts else texts
+def main():
+    """Attack the machine texts of load_otb(SPLIT) (all, or a random sample of N_TEXTS, seed 0) with seed 42 per attack
+    like RAID's pipeline; write data/attacks/<SPLIT>_<attack>.jsonl with text_id, url, model, text, n_edits."""
+    texts = [item for item in load_otb(SPLIT) if item[2] == 1]  # item = (url, text, label, model), label 1 = machine
+    texts = random.Random(0).sample(texts, N_TEXTS) if N_TEXTS else texts
     ATTACK_DIR.mkdir(parents=True, exist_ok=True)
-    for name in attack_names:
+    for name in ATTACK_NAMES or ATTACKS:
         attack, rate = ATTACKS[name]
         random.seed(42)
-        with open(ATTACK_DIR / f"{split}_{name}.jsonl", "w") as out:
+        with open(ATTACK_DIR / f"{SPLIT}_{name}.jsonl", "w") as out:
             for k, (url, text, _, model) in enumerate(texts):
                 new_text, n_edits = attack(text, rate)
                 out.write(json.dumps(dict(text_id=f"{name}_{k}", url=url, model=model, text=new_text, n_edits=n_edits)) + "\n")
                 if k % 1000 == 0:
                     print(name, k, len(texts), flush=True)
-        print("wrote", ATTACK_DIR / f"{split}_{name}.jsonl", flush=True)
+        print("wrote", ATTACK_DIR / f"{SPLIT}_{name}.jsonl", flush=True)
 
 
-if __name__ == "__main__":  # raid.py [split=test] [n_texts=40 | all] [attack ... = all]
-    args = sys.argv[1:] + ["test", "40"][len(sys.argv) - 1:]  # fill in the missing defaults
-    main(args[0], args[2:] or list(ATTACKS), None if args[1] == "all" else int(args[1]))
+if __name__ == "__main__":
+    main()

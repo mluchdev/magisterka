@@ -4,7 +4,9 @@ import numpy as np
 
 ROOT = Path(__file__).parent.parent
 DATA = ROOT / "data"
-OBSERVER_MODEL = "nvidia/NVIDIA-Nemotron-3-Nano-4B-FP8"
+SPLITS = ["test", "val", "train"]  # OpenTuringBench splits, in processing order
+OBSERVER_MODEL = "nvidia/NVIDIA-Nemotron-3-Nano-4B-FP8"  # local observer / summariser; its tokenizer = Ultra's (same vocabulary, checked)
+WRAP = "Write a news article based on this summary.\n\nSummary: {}"  # observer scoring context and watermark experiment prompt
 
 
 def ranks(s):
@@ -14,7 +16,7 @@ def ranks(s):
 
 
 def auroc(y, s):
-    """y 0/1, s scores (higher = machine). Mann-Whitney U, ties count 1/2."""
+    """y 0/1, s scores (higher = machine)."""
     n1, n0 = y.sum(), (1 - y).sum()
     return float((ranks(s)[y == 1].sum() - n1 * (n1 + 1) / 2) / (n1 * n0))
 
@@ -28,3 +30,4 @@ def roc(y, s):
     """FPR and TPR at every score threshold, from high to low."""
     y = y[np.argsort(-s)]
     return np.r_[0, np.cumsum(1 - y) / (1 - y).sum()], np.r_[0, np.cumsum(y) / y.sum()]
+

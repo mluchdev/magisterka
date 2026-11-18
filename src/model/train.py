@@ -11,7 +11,8 @@ from common import auroc, tpr_at_fpr
 from data.observer_data import TokenDataset
 from model.mamba_detector import MambaDetector
 
-CFG = dict(split=sys.argv[1] if len(sys.argv) > 1 else "test", d=64, n_layers=2, max_len=1024, batch_size=16, lr=1e-3, epochs=5, seed=0)
+CFG = dict(split="test",  # the only split with observer output so far
+           d=64, n_layers=2, max_len=1024, batch_size=16, lr=1e-3, epochs=5, seed=0)
 
 
 @torch.no_grad()

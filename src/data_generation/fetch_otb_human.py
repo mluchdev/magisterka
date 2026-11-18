@@ -13,6 +13,7 @@ from bs4 import BeautifulSoup
 from huggingface_hub import hf_hub_download
 
 sys.path.insert(0, str(Path(__file__).parent.parent))  # flat modules in src/
+from common import SPLITS
 from data_generation.openturingbench import DATASET_ID, HUMAN_DIR
 
 WORKERS = 4  # each worker sleeps 1 s after a request, so ~4 requests/s at most
@@ -78,5 +79,5 @@ def main(split):
 
 
 if __name__ == "__main__":
-    for split in sys.argv[1:] or ["test", "val", "train"]:
+    for split in SPLITS:
         main(split)

@@ -26,7 +26,7 @@ def strip_labels(text: str) -> str:
 
 
 # trailing boilerplate paragraphs (matched at paragraph start, case-insensitive): human = HuffPost promos/credits/
-# corrections, machine = notes/disclaimers/placeholders/end markers. Mapped with find_artifacts.py on test.
+# corrections, machine = notes/disclaimers/placeholders/end markers.
 FOOTER = re.compile(r"^[(\[]?\s*(note\b|editor[’']?s note|disclaimer|correction|update\b|end of (the )?article|your name|"
                     r"keep in touch|earlier on huff|want more\?|want to read|check (it )?out|like us on|related on huffpost|"
                     r"also on huffpost|do you have|have something to|for a constant|this (post|story|article) (was|has|originally)|"

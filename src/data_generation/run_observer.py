@@ -8,13 +8,13 @@ sys.path.insert(0, str(Path(__file__).parent.parent))  # flat modules in src/
 from common import DATA
 
 MAX_CRASHES = 6
+SCRIPT = "observer.py"
 
 
-def main(args):
+def main():
     """Run observer.py until the split is done; after a crash restart it (it resumes). Gives up after MAX_CRASHES crashes
-    in a row without the .npy growing. Ctrl+C is forwarded once to the observer, which saves and exits."""
-    npy = DATA / "observer" / f"{args[0] if args else 'test'}.npy"
-    size = lambda: npy.stat().st_size if npy.exists() else 0
+    in a row without the .npy files growing. Ctrl+C is forwarded once to the observer, which saves and exits."""
+    size = lambda: sum(p.stat().st_size for p in (DATA / "observer").glob("*.npy"))
     child, stop, crashes = None, [], 0
 
     def on_sigint(*_):
@@ -27,7 +27,7 @@ def main(args):
         before = size()
         print("[run_observer] start", flush=True)
         # own session: a terminal Ctrl+C reaches only this script, which forwards it once (a second one could cut a save short)
-        child = subprocess.Popen([sys.executable, str(Path(__file__).parent / "observer.py"), *args], start_new_session=True)
+        child = subprocess.Popen([sys.executable, str(Path(__file__).parent / SCRIPT)], start_new_session=True)
         code = child.wait()
         subprocess.run(["pkill", "-f", "VLLM::EngineCore"])  # a crashed engine can keep holding GPU memory
         time.sleep(10)
@@ -42,4 +42,4 @@ def main(args):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(main())
