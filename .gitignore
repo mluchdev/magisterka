@@ -29,3 +29,5 @@ data/
 articles/*/
 .venv-vllm/
 wandb/
+*.md
+!README.md
