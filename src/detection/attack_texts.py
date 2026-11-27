@@ -7,10 +7,9 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from attack.raid import ATTACKS
-from common import DATA
-from data.watermark_data import read_watermarked
+from data.watermark_data import ATTACKED, read_watermarked
 
-OUT = DATA / "watermarked_attacks"
+OUT = ATTACKED
 ATTACK_NAMES = list(ATTACKS)  # single attacks to run; an attack whose OUT/<attack>.parquet already exists is skipped
 # Stacked attacks: stack_<k> = the first k attacks of STACK applied one on top of the other, in this order. Synonym (the
 # slowest) comes first, so stack 1 is simply the single synonym attack and is never recomputed.
@@ -58,8 +57,8 @@ def save(frame: pd.DataFrame, path: Path):
 
 
 def main():
-    """Attack every text of data/watermarked/ (watermarked and twins) with each single attack, the fixed stack and the random
-    stacks -> data/watermarked_attacks/<attack>.parquet, stack_<k>.parquet, random_<k>.parquet; only missing files are made."""
+    """Attack every text of the watermarked database (watermarked, twins, humans) with each single attack, the fixed stack and
+    the random stacks -> OUT/<attack>.parquet, stack_<k>.parquet, random_<k>.parquet; only missing files are made."""
     OUT.mkdir(parents=True, exist_ok=True)
     texts = read_watermarked(["text_id", "prompt_id", "text"]).sort_values("text_id", ignore_index=True)  # fixed order: reproducible
     for name in [name for name in ATTACK_NAMES if not (OUT / f"{name}.parquet").exists()]:

@@ -1,64 +1,163 @@
 import sys
 from contextlib import nullcontext
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pandas as pd
 import torch
 import transformers
-from peft import PeftModel
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
-from data.spoof_data import SPOOFED, STUDENT, STUDENT_DIR, VICTIM_TEMPERATURE
+from data.spoof_data import END_OF_TURN, EWS, EWS_COUNTS, SPOOFED, STUDENT, VICTIM_TEMPERATURE
 from data.watermark_data import read_watermarked
-from data_generation.watermarked_texts import USER
+from spoofing.ews import D0_FACTORS, EWSBias, EWSTable
+from spoofing.oracle import OracleBias, TrueSignal
+from spoofing.student import chat_prompt, load_student, news_chat
 
-N_EVAL = 500  # prompts: the first N_EVAL test-split pairs of data/watermarked_news (never in the victim's texts)
+N_EVAL = 200  # prompts: the first N_EVAL test-split pairs of data/watermarked_news (never in the victim's texts); configs up to local_only have 500
 BATCH_SIZE = 16
-MAX_NEW = 1024  # = the victim's MAX_TOKENS
-TOP_K = 40  # = the victim's sampling (synthid.watermark.TOP_K)
-ADAPTER = STUDENT_DIR / "epoch_3"  # the trained student (distill.py, last epoch)
-CONFIGS = {"original": False, "distill_only": True}  # configuration -> LoRA adapter on? (off = the untrained Qwen3-0.6B)
 SEED = 0
+SAMPLING = {
+    "ours": {"top_k": 40, "top_p": 1.0, "max_new_tokens": 1024},  # = the victim's top-k and MAX_TOKENS
+    # DITTO repo: min_length = 30 + max_new_tokens bans EOS until ~512 new tokens; top-k 50 and top-p 0.9 = Llama's generation defaults
+    "repo": {"top_k": 50, "top_p": 0.9, "min_new_tokens": 512, "max_new_tokens": 512},
+}
+ALPHAS = [1.0, 2.0, 2.5, 4.5]  # strengths of the injected EWS: the repo's config has 2.5, the paper's main setting 4.5
+REPO_ALPHAS = [2.5, 4.5]
+VARIANTS = ["minus_d0", "local_only"]  # other factors on d0 (ews.D0_FACTORS)
+VARIANT_ALPHAS = [2.5, 4.5]
+COUNT_ALPHAS = [2.5, 4.5]  # the EWS formula on the count table (extract_counts.py)
+# oracle: logits += alpha * (true mean g - 0.5) on the pairs of a pair set (oracle.allowed_pairs); its values are ~10x smaller than d0, d1
+ORACLE_PAIR_SETS = ["top50", "ditto", "all"]
+ORACLE_ALPHAS = [10.0]  # 32-prompt pilot: detects strongly while repeating no more than the base model; 40 only loops
+
+
+# what is added to the logits: one class per kind, each builds its logits processors
+
+@dataclass
+class NoBias:
+    def processors(self, signal: TrueSignal, device: torch.device) -> list:
+        return []
+
+
+@dataclass
+class TableBias:
+    """The bias of an extracted table (ews.EWSBias).
+
+    alpha: strength.
+    table: file of the table.
+    d0_factor: factor on its global part (ews.D0_FACTORS)."""
+    alpha: float
+    table: Path = EWS
+    d0_factor: float = D0_FACTORS["ditto"]
+
+    def processors(self, signal: TrueSignal, device: torch.device) -> list:
+        return [EWSBias(EWSTable.load(self.table), self.alpha, device, self.d0_factor)]
+
+
+@dataclass
+class TrueBias:
+    alpha: float
+    pair_set: str  # which pairs (u, v) get the bias (oracle.allowed_pairs)
+
+    def processors(self, signal: TrueSignal, device: torch.device) -> list:
+        return [OracleBias(signal, EWSTable.load(EWS), self.alpha, self.pair_set)]
+
+
+@dataclass
+class Config:
+    """One run: how its N_EVAL texts are generated.
+
+    bias: what is added to the logits.
+    adapter_on: True = trained student M_S, False = original M_O.
+    sampling: key of SAMPLING."""
+    bias: NoBias | TableBias | TrueBias = field(default_factory=NoBias)
+    adapter_on: bool = False  # off = the untrained student
+    sampling: str = "ours"
+
+
+def config_name(method: str, alpha: float) -> str:
+    return f"{method}_alpha_{alpha}"  # plot_results.py reads method and alpha back from this
+
+
+def build_configs() -> dict[str, Config]:
+    configs = {"original": Config(), "distill_only": Config(adapter_on=True)}
+    for alpha in ALPHAS:
+        configs[config_name("ditto", alpha)] = Config(TableBias(alpha))
+    configs["repo_original"] = Config(sampling="repo")
+    configs["repo_distill_only"] = Config(adapter_on=True, sampling="repo")
+    for alpha in REPO_ALPHAS:
+        configs[config_name("repo_ditto", alpha)] = Config(TableBias(alpha), sampling="repo")
+    for variant in VARIANTS:
+        for alpha in VARIANT_ALPHAS:
+            configs[config_name(variant, alpha)] = Config(TableBias(alpha, d0_factor=D0_FACTORS[variant]))
+    for alpha in COUNT_ALPHAS:
+        configs[config_name("counts", alpha)] = Config(TableBias(alpha, table=EWS_COUNTS))
+    for pair_set in ORACLE_PAIR_SETS:
+        for alpha in ORACLE_ALPHAS:
+            configs[config_name(f"oracle_{pair_set}", alpha)] = Config(TrueBias(alpha, pair_set))
+    return configs
+
+
+CONFIGS = build_configs()
 
 
 def eval_prompts() -> pd.DataFrame:
     pairs = read_watermarked(["prompt_id", "split", "source", "title", "category", "date"])
-    return pairs[(pairs.split == "test") & (pairs.source == "watermarked")].sort_values("prompt_id").head(N_EVAL)
+    test_pairs = pairs[(pairs.split == "test") & (pairs.source == "watermarked")]
+    return test_pairs.sort_values("prompt_id").head(N_EVAL)
+
+
+def cut_at_end(tokens: list[int], end_ids: list[int]) -> tuple[list[int], str]:
+    """tokens: a generated row, still with whatever follows its end token (padding).
+    end_ids: the tokens that end a text.
+    Returns (the tokens before the first end token, "eos"), or (all tokens, "length") if there is none."""
+    for position, token in enumerate(tokens):
+        if token in end_ids:
+            return tokens[:position], "eos"
+    return tokens, "length"
 
 
 @torch.no_grad()
-def generate(model, tokenizer, prompts: pd.DataFrame, config: str) -> pd.DataFrame:
-    """One sampled article per prompt (Qwen chat template, thinking off, temperature VICTIM_TEMPERATURE, top-k TOP_K)."""
-    rows, end_ids = [], [tokenizer.convert_tokens_to_ids("<|im_end|>"), tokenizer.eos_token_id]
+def generate(model, tokenizer, prompts: pd.DataFrame, name: str, processors: list, sampling: dict) -> pd.DataFrame:
+    """One text per prompt.
+
+    prompts: rows with prompt_id, title, category, date.
+    name: name of the configuration, stored with every text.
+    processors: the logit biases ([] = none).
+    sampling: a value of SAMPLING."""
+    end_ids = [tokenizer.convert_tokens_to_ids(END_OF_TURN), tokenizer.eos_token_id]
+    rows = []
     for start in range(0, len(prompts), BATCH_SIZE):
         batch = prompts.iloc[start:start + BATCH_SIZE]
-        chats = [[{"role": "user", "content": USER.format(title=row.title, category=row.category, date=row.date)}] for row in batch.itertuples()]
-        inputs = tokenizer.apply_chat_template(chats, add_generation_prompt=True, enable_thinking=False, padding=True, return_dict=True, return_tensors="pt").to(model.device)
+        chats = [news_chat(row) for row in batch.itertuples()]
+        inputs = chat_prompt(tokenizer, chats, padding=True, return_tensors="pt").to(model.device)
         torch.manual_seed(SEED + start)
-        outputs = model.generate(**inputs, do_sample=True, temperature=VICTIM_TEMPERATURE, top_k=TOP_K, top_p=1.0, max_new_tokens=MAX_NEW, eos_token_id=end_ids, pad_token_id=tokenizer.pad_token_id)
-        for row, new in zip(batch.itertuples(), outputs[:, inputs["input_ids"].shape[1]:].tolist()):
-            ended = [i for i, token in enumerate(new) if token in end_ids]  # generate pads finished rows with pad = <|endoftext|>
-            tokens = new[:ended[0]] if ended else new
-            rows.append({"text_id": f"spoof_{config}_{row.prompt_id}", "prompt_id": row.prompt_id, "config": config,
-                         "text": tokenizer.decode(tokens), "n_tokens": len(tokens), "finish_reason": "eos" if ended else "length"})
-        print(f"{config}: {len(rows)}/{len(prompts)} texts", flush=True)
+        outputs = model.generate(**inputs, **sampling, do_sample=True, temperature=VICTIM_TEMPERATURE, eos_token_id=end_ids,
+                                 pad_token_id=tokenizer.pad_token_id, logits_processor=transformers.LogitsProcessorList(processors))
+        prompt_length = inputs["input_ids"].shape[1]
+        for row, new_tokens in zip(batch.itertuples(), outputs[:, prompt_length:].tolist()):
+            tokens, finish_reason = cut_at_end(new_tokens, end_ids)
+            rows.append({"text_id": f"spoof_{name}_{row.prompt_id}", "prompt_id": row.prompt_id, "config": name,
+                         "text": tokenizer.decode(tokens), "n_tokens": len(tokens), "finish_reason": finish_reason})
+        print(f"{name}: {len(rows)}/{len(prompts)} texts", flush=True)
     return pd.DataFrame(rows)
 
 
 def main():
-    """Every configuration of CONFIGS whose data/spoofing/spoofed/<config>.parquet is missing: N_EVAL articles from Qwen3-0.6B
-    with the trained LoRA adapter switched on (distill_only) or off (original)."""
+    """Every configuration of CONFIGS whose SPOOFED/<config>.parquet is missing: N_EVAL articles from the student with the
+    trained LoRA adapter switched on (*distill_only) or off (all others, with the bias of their Config)."""
     SPOOFED.mkdir(parents=True, exist_ok=True)
     tokenizer = transformers.AutoTokenizer.from_pretrained(STUDENT, padding_side="left")
-    base = transformers.AutoModelForCausalLM.from_pretrained(STUDENT, dtype=torch.bfloat16, device_map="cuda")
-    model = PeftModel.from_pretrained(base, ADAPTER).eval()
+    model = load_student(torch.bfloat16)
     prompts = eval_prompts()
-    for config, adapter_on in CONFIGS.items():
-        path = SPOOFED / f"{config}.parquet"
+    signal = TrueSignal(tokenizer, model.config.vocab_size, model.device)
+    for name, config in CONFIGS.items():
+        path = SPOOFED / f"{name}.parquet"
         if path.exists():
             continue
-        with nullcontext() if adapter_on else model.disable_adapter():
-            texts = generate(model, tokenizer, prompts, config)
+        with nullcontext() if config.adapter_on else model.disable_adapter():
+            texts = generate(model, tokenizer, prompts, name, config.bias.processors(signal, model.device), SAMPLING[config.sampling])
         texts.to_parquet(path.with_suffix(".tmp"))
         path.with_suffix(".tmp").rename(path)
 

@@ -26,6 +26,7 @@ SKIP = re.compile(r"^(published|accepted|preprint|under review|acl|findings|proc
 # titles the .md heading garbles (OCR/typesetting); name -> real title
 TITLES = {
     "lu_sco": "Large Language Models can be Guided to Evade AI-Generated Text Detection",
+    "stiff_disinfo": "Detecting computer-generated disinformation",
     "remark_llm": "REMARK-LLM: A Robust and Efficient Watermarking Framework for Generative Large Language Models",
     "upv": "An Unforgeable Publicly Verifiable Watermark for Large Language Models",
 }
@@ -35,14 +36,16 @@ MANUAL = {"Ai-detection-tools-accuracy", "c2pa", "kulkarni_grover"}  # covered b
 
 
 def get(url: str) -> str:
-    for wait in (1, 5, 15):  # be polite, retry on 429
+    for wait in (1, 5, 15, 30, 60):  # be polite, retry on 429 and connection errors
         time.sleep(wait if wait > 1 else 0.5)
         try:
             return urllib.request.urlopen(url, timeout=20).read().decode()
         except urllib.error.HTTPError as e:
             if e.code != 429:
                 raise
-    raise RuntimeError("rate limited")
+        except (urllib.error.URLError, TimeoutError):
+            pass
+    raise RuntimeError("rate limited or offline")
 
 
 def title_of(md: Path) -> str:
@@ -68,6 +71,7 @@ def arxiv(title: str) -> str | None:
     aid = e.findtext(ATOM + "id").rsplit("/abs/", 1)[1].split("v")[0]
     return (f"@misc{{x,\n  title = {{{' '.join(e.findtext(ATOM + 'title').split())}}},\n"
             f"  author = {{{authors}}},\n  year = {{{e.findtext(ATOM + 'published')[:4]}}},\n"
+            f"  howpublished = {{arXiv preprint arXiv:{aid}}},\n"
             f"  eprint = {{{aid}}},\n  archiveprefix = {{arXiv}},\n  url = {{https://arxiv.org/abs/{aid}}},\n}}")
 
 
@@ -83,6 +87,14 @@ def bibtex(title: str) -> str | None:
 def field(entry: str, name: str) -> str:
     m = re.search(rf"\b{name}\s*=\s*[{{\"]+([^}}\"]*)", entry)
     return m.group(1) if m else ""
+
+
+def tidy(entry: str) -> str:
+    """Adapt an entry to plainnat: title case kept, no URL next to a DOI, page range with --."""
+    entry = re.sub(r"\btitle\s*=\s*\{([^{}]*)\}", lambda m: "title={{" + m.group(1) + "}}", entry, count=1)
+    if re.search(r"\bdoi\s*=", entry, re.I):  # plainnat prints the DOI already
+        entry = re.sub(r"\burl\s*=\s*\{[^}]*\},\s*", "", entry)
+    return re.sub(r"\bpages\s*=\s*\{[^}]*\}", lambda m: m.group(0).replace("–", "--"), entry)
 
 
 def key_of(entry: str) -> str:
@@ -105,6 +117,10 @@ if __name__ == "__main__":
             missing.append(f"{n}: {title}")
             continue
         entry = re.sub(r"month\s*=\s*([A-Za-z]{3})[a-z]*", lambda m: "month=" + m.group(1).lower(), entry)
+        entry = tidy(entry)
+        if any(similar(field(entry, "title"), field(e, "title")) for e in found):  # same paper, two PDFs
+            print(f"{n}: duplicate of an earlier paper, skipped")
+            continue
         key = key_of(entry)
         used[key] = used.get(key, 0) + 1
         if used[key] > 1:  # same author + year: kirchenbauer2023b

@@ -18,6 +18,7 @@ dependencies = [
     "numpy>=2.5.4",
     "openai>=3.49.0",
     "packaging>=26.3",
+    "peft>=0.22.0",
     "requests>=2.34.2",
     "setuptools>=84.2.1",
     "synthid-text",

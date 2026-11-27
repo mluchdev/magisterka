@@ -1,4 +1,5 @@
 % Przygotowano na podstawie Zarządzenia 6/2025 Rektora Politechniki Łódzkiej z dnia 11 marca 2025 r. w sprawie Regulaminu dyplomowania oraz Procedury antyplagiatowej prac dyplomowych w Politechnice Łódzkiej
+
 \documentclass[W2, polski]{ThesisPLodz}
 \usepackage[T2A,T1]{fontenc}
 \usepackage{enumitem}
@@ -61,7 +62,7 @@ Second language (usually English) abstract text, maximum 2000 symbols including 
 Duże modele językowe 
 % Co rozumiem przez zidentyfikowanie pochodzenia tekstu
 % Dlaczego to trudne
-% samo wykrycie tekstu ze to LLM nie wystarczy w szczegolnosci jesli mowa o tekscie niebezpiecznym \cite{ko_bench}
+% samo wykrycie tekstu ze to LLM nie wystarczy w szczegolnosci jesli mowa o tekscie niebezpiecznym \cite{ko2026}
 
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
@@ -101,7 +102,7 @@ Duże modele językowe
 
     \section{Benchmarks and databases} 
         MAA (model authorship attribution) that uses MAA bench the dataset consists of 5 major model families: GPT, Claude, Gemini, Llama and Mistral. The oldest model is used for training and remaining are used for the test \cite{ko2026}.
-        However due to constricted resources more interesting benchmark to this work is OpenTuringBench, that includes only open sourced models that are smaller in size and cheaper to run locally (Llama 3, Gemma2, Qwen, Mistral, Phi3, NeuralChat, SOLAR) \cite{LaCavaOpenTuring}. The benchmark is divided into 7 evaluation goals:
+        However due to constricted resources more interesting benchmark to this work is OpenTuringBench, that includes only open sourced models that are smaller in size and cheaper to run locally (Llama 3, Gemma2, Qwen, Mistral, Phi3, NeuralChat, SOLAR) \cite{lacava2025}. The benchmark is divided into 7 evaluation goals:
         \begin{enumerate}[label=E\arabic*, start=0]
             \item Default evaluation of test set of news articles with temperature set to 0.01,
             \item Articles with higher temperature (values 0.7 - 1.0) thus higher creativity of the generated text,
@@ -111,14 +112,19 @@ Duże modele językowe
             \begin{itemize}
                 \item Human-Content Revision -- human-written text is revised by each model. Machine generated revisions blend with human written text, while human generated text retains most of its patterns,
                 \item Language models are asked to continue human-written text.
-            \end{itemize} \cite{LaCavaOpenTuring}
+            \end{itemize} \cite{lacava2025}
             \item Texts that are written in different domain from the training set,
             \item Generalization on unseen models (in that case Yi-1.5-9B-Chat).
         \end{enumerate}
 
+    \section{Watermark}
+        SynthID is the main method used for watermarking text \cite{dathathri2024}, this method is widely applied in LLMs like Anthropic's Claude series, Google's Gemini or Google's Gemma models. Despite the fact that this method is less susceptible on attacks than older methods \cite{dathathri2024}, it demonstrates strong robustness towards context preserving methods like synonim substitution or DIPPER paraphrasing \cite{han2025}. However it's still susceptible towards copy-paste attack (pasting watermarked text into a larger body of non-watermarked text) or re-translation attacks (especially for English - Chinese - English re-translations) \cite{han2025}. 
+        A different approach is to steal the watermark instead of removing it without knowing what words are watermarked and what are not. There are two main approaches the one described in \cite{jovanovic2024} describes listing
+
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 \chapter{Materiały i metody} \label{ch:materialymetody}
+    Na poczatku uzyta zostala baza danych z OpenTuringBench \cite{OTB}.
 
 
 \section{Przykład pojedynczego rysunku}

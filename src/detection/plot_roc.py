@@ -10,14 +10,14 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from attack.raid import ATTACKS
-from common import DATA, roc
+from common import roc
+from data.watermark_data import FIGURES, RETRANSLATION
 from detection.attack_texts import OUT, RANDOM_NAMES, STACK, STACK_NAMES
 
-FIGURES = DATA / "figures_watermark"
 MIN_FPR = 1e-3  # left edge of the log FPR axis; FPR 0 (no twin above the threshold) is drawn there
 TEMPERATURES = [0.5, 0.7, 1.0]
-# colours: the dataviz skill's reference palette (categorical slots 1-4, blue ramp for ordered things), grey for the rest
-HIGHLIGHT = {"none": "#2a78d6", "whitespace": "#eb6834", "synonym": "#1baf7a", STACK_NAMES[-1]: "#eda100"}
+# colours: the dataviz skill's reference palette (categorical slots 1-5, blue ramp for ordered things), grey for the rest
+HIGHLIGHT = {"none": "#2a78d6", "whitespace": "#eb6834", "synonym": "#1baf7a", STACK_NAMES[-1]: "#eda100", RETRANSLATION: "#e87ba4"}
 OTHER = "#c3c2b7"
 TEMPERATURE_COLORS = ["#86b6ef", "#2a78d6", "#104281"]
 # stack sizes drawn in the stacking figures: 5 blue steps are the most that stay visibly apart (validator: adjacent lightness gap >= 0.06)
@@ -64,7 +64,7 @@ def subsets(results: pd.DataFrame) -> list[tuple[str, pd.DataFrame]]:
 
 
 def by_temperature(results: pd.DataFrame, path: Path):
-    """One panel per temperature subset: every single attack + all stacked; grey = attacks that barely matter."""
+    """One panel per temperature subset: every single attack + retranslation + all stacked; grey = attacks that barely matter."""
     figure, axes = panels(4, 4)
     for ax, (title, subset) in zip(axes, subsets(results)):
         for name, group in subset.groupby("attack", sort=False):
@@ -107,10 +107,10 @@ def stacking(results: pd.DataFrame, path: Path, names: list[str], stack_labels: 
 
 
 def main():
-    """ROC figures of data/watermarked_attacks/detection.parquet -> data/figures_watermark/roc_*.png."""
+    """ROC figures of OUT/detection.parquet -> FIGURES/roc_*.png."""
     FIGURES.mkdir(parents=True, exist_ok=True)
     plt.rcParams.update({"font.family": "sans-serif", "figure.facecolor": "#fcfcfb", "axes.facecolor": "#fcfcfb"})
-    results = pd.read_parquet(OUT / "detection.parquet")
+    results = pd.read_parquet(OUT / "detection.parquet").query("source != 'human'")  # ROC = watermarked vs twins
     by_temperature(results, FIGURES / "roc_by_temperature.png")
     by_attack(results, FIGURES / "roc_by_attack.png")
     stacking(results, FIGURES / "roc_stacking.png", [STACK[0], *STACK_NAMES], FIXED_STACK_LABELS)
