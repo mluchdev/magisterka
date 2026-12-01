@@ -8,25 +8,27 @@ import torch
 import transformers
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
-from data.spoof_data import END_OF_TURN, EWS, EWS_COUNTS, SPOOFED, STUDENT, VICTIM_TEMPERATURE
+from common import DATA
 from data.watermark_data import read_watermarked
+from spoofing.commons import COUNT_BEFORES, END_OF_TURN, MIN_PAIR_COUNTS, STUDENT, VICTIM_TEMPERATURE
 from spoofing.ews import D0_FACTORS, EWSBias, EWSTable
 from spoofing.oracle import OracleBias, TrueSignal
 from spoofing.student import chat_prompt, load_student, news_chat
 
-N_EVAL = 200  # prompts: the first N_EVAL test-split pairs of data/watermarked_news (never in the victim's texts); configs up to local_only have 500
-BATCH_SIZE = 16
+N_EVAL = 500  # prompts: the first N_EVAL test-split pairs of data/watermarked_news (never in the victim's texts); an existing file is
+# not topped up: the oracle_* files on disk have 200
+BATCH_SIZE = 64  # 5.6 GiB reserved at the full 1024 tokens; configs up to local_only and oracle_* were generated with 16
 SEED = 0
 SAMPLING = {
     "ours": {"top_k": 40, "top_p": 1.0, "max_new_tokens": 1024},  # = the victim's top-k and MAX_TOKENS
     # DITTO repo: min_length = 30 + max_new_tokens bans EOS until ~512 new tokens; top-k 50 and top-p 0.9 = Llama's generation defaults
     "repo": {"top_k": 50, "top_p": 0.9, "min_new_tokens": 512, "max_new_tokens": 512},
 }
-ALPHAS = [1.0, 2.0, 2.5, 4.5]  # strengths of the injected EWS: the repo's config has 2.5, the paper's main setting 4.5
+ALPHAS = [1.0, 1.5, 2.0, 2.5, 3.5, 4.5]  # strengths of the injected EWS: the repo's config has 2.5, the paper's main setting 4.5
 REPO_ALPHAS = [2.5, 4.5]
 VARIANTS = ["minus_d0", "local_only"]  # other factors on d0 (ews.D0_FACTORS)
 VARIANT_ALPHAS = [2.5, 4.5]
-COUNT_ALPHAS = [2.5, 4.5]  # the EWS formula on the count table (extract_counts.py)
+COUNT_ALPHAS = [2.5, 4.5, 1.5, 3.5, 2.0, 1.0]  # the EWS formula on the count tables, in the order they are generated
 # oracle: logits += alpha * (true mean g - 0.5) on the pairs of a pair set (oracle.allowed_pairs); its values are ~10x smaller than d0, d1
 ORACLE_PAIR_SETS = ["top50", "ditto", "all"]
 ORACLE_ALPHAS = [10.0]  # 32-prompt pilot: detects strongly while repeating no more than the base model; 40 only loops
@@ -48,7 +50,7 @@ class TableBias:
     table: file of the table.
     d0_factor: factor on its global part (ews.D0_FACTORS)."""
     alpha: float
-    table: Path = EWS
+    table: Path = DATA / "ditto_all_contexts/llama-3.2-1b_lr1e-4_3ep/ews.pt"
     d0_factor: float = D0_FACTORS["ditto"]
 
     def processors(self, signal: TrueSignal, device: torch.device) -> list:
@@ -61,7 +63,7 @@ class TrueBias:
     pair_set: str  # which pairs (u, v) get the bias (oracle.allowed_pairs)
 
     def processors(self, signal: TrueSignal, device: torch.device) -> list:
-        return [OracleBias(signal, EWSTable.load(EWS), self.alpha, self.pair_set)]
+        return [OracleBias(signal, EWSTable.load(DATA / "ditto_all_contexts/llama-3.2-1b_lr1e-4_3ep/ews.pt"), self.alpha, self.pair_set)]
 
 
 @dataclass
@@ -91,8 +93,12 @@ def build_configs() -> dict[str, Config]:
     for variant in VARIANTS:
         for alpha in VARIANT_ALPHAS:
             configs[config_name(variant, alpha)] = Config(TableBias(alpha, d0_factor=D0_FACTORS[variant]))
-    for alpha in COUNT_ALPHAS:
-        configs[config_name("counts", alpha)] = Config(TableBias(alpha, table=EWS_COUNTS))
+    for alpha in COUNT_ALPHAS:  # outermost, so a stopped run already holds every table at its first strengths
+        configs[config_name("counts", alpha)] = Config(TableBias(alpha, table=DATA / "ditto_all_contexts/llama-3.2-1b_lr1e-4_3ep/ews_counts.pt"))
+        for before in COUNT_BEFORES:
+            for min_count in MIN_PAIR_COUNTS:
+                name = config_name(f"counts_full_{before}_min{min_count}", alpha)
+                configs[name] = Config(TableBias(alpha, table=DATA / f"ditto_all_contexts/llama-3.2-1b_lr1e-4_3ep/ews_counts_full_{before}_min{min_count}.pt"))
     for pair_set in ORACLE_PAIR_SETS:
         for alpha in ORACLE_ALPHAS:
             configs[config_name(f"oracle_{pair_set}", alpha)] = Config(TrueBias(alpha, pair_set))
@@ -145,15 +151,16 @@ def generate(model, tokenizer, prompts: pd.DataFrame, name: str, processors: lis
 
 
 def main():
-    """Every configuration of CONFIGS whose SPOOFED/<config>.parquet is missing: N_EVAL articles from the student with the
+    """Every configuration of CONFIGS whose spoofed/<config>.parquet is missing: N_EVAL articles from the student with the
     trained LoRA adapter switched on (*distill_only) or off (all others, with the bias of their Config)."""
-    SPOOFED.mkdir(parents=True, exist_ok=True)
+    folder = DATA / "ditto_all_contexts/llama-3.2-1b_lr1e-4_3ep/spoofed"
+    folder.mkdir(parents=True, exist_ok=True)
     tokenizer = transformers.AutoTokenizer.from_pretrained(STUDENT, padding_side="left")
     model = load_student(torch.bfloat16)
     prompts = eval_prompts()
     signal = TrueSignal(tokenizer, model.config.vocab_size, model.device)
     for name, config in CONFIGS.items():
-        path = SPOOFED / f"{name}.parquet"
+        path = folder / f"{name}.parquet"
         if path.exists():
             continue
         with nullcontext() if config.adapter_on else model.disable_adapter():

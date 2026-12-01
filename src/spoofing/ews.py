@@ -9,7 +9,7 @@ import transformers
 from torch.nn.utils.rnn import pad_sequence
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
-from data.spoof_data import read_victim, training_texts
+from spoofing.commons import read_victim, training_texts
 
 # DITTO repo (watermark_stealing/, utils/analyze_prefix_frequency.py):
 CONTEXT = 200  # only the first 200 tokens of each response are fed to the models (no prompt)
@@ -67,16 +67,31 @@ class EWSBias(transformers.LogitsProcessor):
 
     table: the extracted signal (ews.pt or ews_counts.pt).
     alpha: strength of the bias.
-    d0_factor: factor on the global part, see D0_FACTORS."""
+    d0_factor: factor on the global part, see D0_FACTORS.
+
+    The local part stays a list of TOP entries per prefix (a full prefixes x vocabulary table would take 22 GB for the count
+    tables with every token as a prefix). One extra last row of zeros serves the tokens that are no prefix."""
 
     def __init__(self, table: EWSTable, alpha: float, device: torch.device, d0_factor: float = 1.0):
+        local = alpha * (table.values * table.weights[:, None])
+        no_tokens = torch.zeros_like(table.tokens[:1])
+        no_values = torch.zeros_like(local[:1])
         self.global_bias = d0_factor * alpha * table.d0.to(device)
-        self.local_bias = (alpha * table.dense(table.values * table.weights[:, None])).to(device)
+        self.local_tokens = torch.cat([table.tokens, no_tokens]).to(device)  # (prefixes + 1, TOP)
+        self.local_values = torch.cat([local, no_values]).to(device)  # (prefixes + 1, TOP)
         self.rows = prefix_rows(table.prefixes.to(device), len(table.d0))
 
+    def local_of(self, previous: torch.Tensor, following: torch.Tensor) -> torch.Tensor:
+        """previous, following: (pairs,), pair i is (previous[i], following[i]).
+        Returns (pairs,) the local bias of every pair, 0 if it is not listed."""
+        rows = self.rows[previous]
+        listed = self.local_tokens[rows] == following[:, None]
+        return (self.local_values[rows] * listed).sum(1)
+
     def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
-        previous = input_ids[:, -1]
-        return scores + self.global_bias + self.local_bias[self.rows[previous]]
+        rows = self.rows[input_ids[:, -1]]
+        # add, not overwrite: a row filled up with token 0 and value 0 repeats that token
+        return (scores + self.global_bias).scatter_add(1, self.local_tokens[rows], self.local_values[rows])
 
 
 # ---- building a table from the victim's texts (extract.py, extract_counts.py) ----

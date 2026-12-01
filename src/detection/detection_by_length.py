@@ -29,8 +29,7 @@ ATTACKS_TO_SHOW = ["none", *[name for name in ATTACKS if name != "none"], RETRAN
 
 
 def prefix_scores(texts: pd.DataFrame, originals: pd.DataFrame, tokenizer) -> pd.DataFrame:
-    """Per text (re-tokenized with Nemotron's tokenizer) and length n of LENGTHS it reaches: p-value of its first n tokens with
-    the key of its original."""
+    """Per text (re-tokenized with Nemotron's tokenizer) and length n of LENGTHS it reaches: p-value of its first n tokens with the key of its original."""
     rows = []
     for row in texts.merge(originals, on="text_id").itertuples():
         ids = tokenizer(row.text, add_special_tokens=False).input_ids

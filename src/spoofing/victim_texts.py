@@ -11,16 +11,20 @@ import torch
 import transformers
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
-from common import OBSERVER_MODEL
-from data.spoof_data import HELD_OUT, VICTIM, VICTIM_KEY, VICTIM_POSITIONS, VICTIM_TEMPERATURE, WATERMARK_HISTORY, WATERMARK_NGRAM
+from common import DATA, OBSERVER_MODEL
 from data_generation.watermarked_texts import USER, describe, load_pairs, save_shard
 from encoding_experiments.nemotron_fp8 import load_nemotron
+from spoofing.commons import VICTIM_KEY, VICTIM_TEMPERATURE, WATERMARK_HISTORY, WATERMARK_NGRAM
 from synthid.watermark import Job, generate
 
 BATCH_ROWS = 12  # rows generated at once (continuous batching); 8 GB GPU
 SHARD_TEXTS = 32  # finished texts per parquet shard
 MAX_TOKENS = 1024  # = the student's training cutoff; Nemotron news articles are ~740 tokens on average
 SEED = 0
+VICTIM = DATA / "ditto_all_contexts/victim"  # teacher dataset: Nemotron news articles, all watermarked with VICTIM_KEY
+# positions in watermarked_texts.load_pairs' url order: the database uses 0..9999, so these prompts are new
+VICTIM_POSITIONS = range(10_000, 20_500)
+HELD_OUT = 500  # the last HELD_OUT victim texts are never trained on: genuine watermarked references for the evaluation
 
 
 def done_texts() -> set[int]:

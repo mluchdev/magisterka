@@ -10,12 +10,13 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
-from data.spoof_data import RUN, read_spoofed, read_victim
+from common import DATA
+from spoofing.commons import read_victim
 from spoofing.ews import FORMULAS
 
 DETECTOR = "repeats_skipped"  # evaluate.py's name for the original SynthID detector (library default: repeated contexts skipped)
 FPR = 0.01
-OUT = RUN / "figures"
+OUT = DATA / "ditto_all_contexts/llama-3.2-1b_lr1e-4_3ep/figures"
 INK, MUTED, GRID = "#0b0b0b", "#898781", "#e1e0d9"
 BLUE = "#2a78d6"
 
@@ -119,7 +120,7 @@ def repetition_by_config() -> pd.DataFrame:
     """Per config (and "genuine" = held-out victim texts): mean repeated share, and how many texts hit the length limit."""
     victim = read_victim(["text", "held_out", "finish_reason"])
     genuine = victim[victim.held_out].assign(config="genuine")
-    spoofed = read_spoofed()[["config", "text", "finish_reason"]]
+    spoofed = pd.read_parquet(sorted((DATA / "ditto_all_contexts/llama-3.2-1b_lr1e-4_3ep/spoofed").glob("*.parquet")))[["config", "text", "finish_reason"]]
     texts = pd.concat([spoofed, genuine])
     texts["repeat3"] = texts.text.map(repeated_share)
     texts["at_limit"] = texts.finish_reason == "length"
@@ -178,7 +179,7 @@ def plot_tradeoff(rows: pd.DataFrame, path: Path):
 
 
 def main():
-    results = pd.read_parquet(RUN / "detection.parquet")
+    results = pd.read_parquet(DATA / "ditto_all_contexts/llama-3.2-1b_lr1e-4_3ep/detection.parquet")
     OUT.mkdir(parents=True, exist_ok=True)
 
     groups = detection_statistics(results, list(GROUPS))

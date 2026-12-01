@@ -21,9 +21,10 @@ from data.watermark_data import ATTACKED, RETRANSLATION, read_watermarked
 
 PARTS = ATTACKED / f"{RETRANSLATION}_parts"  # one file per PART_TEXTS texts (resume by text_id); joined at the end
 TRANSLATOR = "Qwen/Qwen3-4B-Instruct-2507-FP8"
+SOURCES = ["watermarked"]  # which texts of the database to retranslate (twins and humans left out)
 PART_TEXTS = 128  # ~3.5 min of work: what a Ctrl+C can lose
 # 8 GB GPU: the weights take 4.3 GiB; smaller prefill chunks and an FP8 KV cache leave room for ~100 paragraphs at once
-GPU_UTIL, MAX_MODEL_LEN, BATCHED_TOKENS = 0.90, 8192, 2048
+GPU_UTIL, MAX_MODEL_LEN, BATCHED_TOKENS = 0.85, 8192, 2048  # 0.90 ran out of memory with ~0.5 GB used by the desktop
 TO_CHINESE = "Translate the following text into Simplified Chinese. Output only the translation.\n\n{}"
 TO_ENGLISH = "Translate the following text into English. Output only the translation.\n\n{}"
 
@@ -62,11 +63,12 @@ def retranslate(llm, texts: pd.DataFrame) -> pd.DataFrame:
 
 
 def main():
-    """Retranslate every text of the watermarked database (watermarked, twins, humans) through Chinese
+    """Retranslate the SOURCES texts of the watermarked database through Chinese
     -> ATTACKED/retranslation_zh.parquet. Resumable per part of PART_TEXTS texts; Ctrl+C (or the end) joins the parts done so
     far into that file, so after a stop it holds only part of the texts until a re-run finishes them."""
     PARTS.mkdir(parents=True, exist_ok=True)
-    texts = read_watermarked(["text_id", "text"]).sort_values("text_id", ignore_index=True)
+    texts = read_watermarked(["text_id", "source", "text"])
+    texts = texts[texts.source.isin(SOURCES)].sort_values("text_id", ignore_index=True)
     done = set(pd.read_parquet(PARTS, columns=["text_id"]).text_id) if any(PARTS.glob("*.parquet")) else set()
     todo, n_parts = texts[~texts.text_id.isin(done)], len(list(PARTS.glob("*.parquet")))
     print(f"{len(texts)} texts, {len(texts) - len(todo)} already retranslated", flush=True)

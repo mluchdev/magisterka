@@ -3,6 +3,7 @@ import re
 import sys
 from pathlib import Path
 
+import pandas as pd
 from datasets import load_dataset
 
 sys.path.insert(0, str(Path(__file__).parent.parent))  # flat modules in src/
@@ -71,3 +72,43 @@ def load_otb(split="test"):
             items.setdefault(text, (r["url"], text, int(r["model"] != "human"), r["model"]))
     return list(items.values())
 
+
+# a markdown header line: "# heading", "**bold line**", "*italic line*", "---" (DeepSeek's category/date/headline lines)
+HEADER_LINE = re.compile(r"^\s*(#+\s.*|\*\*.*\*\*|\*[^*].*\*|[-*_]{3,})\s*$")
+MARKDOWN = [(re.compile(r"\*\*(.+?)\*\*"), r"\1"),  # bold
+            (re.compile(r"(?<![*\w])\*(?![\s*])(.+?)(?<![\s*])\*(?![*\w])"), r"\1"),  # italic
+            (re.compile(r"^[ \t]*(#[# \t]*|[-*_]{3,}[ \t]*)$", re.M), ""),  # lines of only marks: "###", "# # #", "---"
+            (re.compile(r"^#+[ \t]*", re.M), "")]  # heading marks
+
+
+HEADER_WORDS = 40  # a header paragraph is shorter; stops an article written entirely in bold from being dropped
+
+
+def is_header(paragraph: str, title: str, date: str, category: str) -> bool:
+    """Short leading paragraph made only of markdown header / label lines, or a plain line repeating the date, category or title."""
+    if len(paragraph.split()) > HEADER_WORDS:
+        return False
+    plain = paragraph.replace("*", "").replace("#", "").strip().lower()
+    repeats = len(plain.split()) < 15 and (plain.startswith(category.lower()) or date.lower() in plain or title.lower() in plain)
+    return repeats or all(HEADER_LINE.match(line) or LABEL.match(line) or not line.strip() for line in paragraph.split("\n"))
+
+
+def strip_markdown(text: str, title: str, date: str, category: str) -> str:
+    """OpenRouter models (DeepSeek) start with a markdown header (category, date, headline, subtitle) and use markdown in
+    the body; OTB and human texts use neither. The header (leading is_header paragraphs) is replaced by the human texts'
+    header "title\n\nMonth D, YYYY\n\n", markdown marks in the body are removed (their text is kept)."""
+    paragraphs = text.strip().split("\n\n")
+    while paragraphs and is_header(paragraphs[0], title, date, category):
+        paragraphs.pop(0)
+    body = "\n\n".join(paragraphs)
+    for pattern, replacement in MARKDOWN:
+        body = pattern.sub(replacement, body)
+    return f"{title}\n\n{date}\n\n{body}"
+
+
+def load_openrouter(name):
+    """Every text of data/openrouter/<name> (openrouter_texts.py; urls of all OTB splits) in the format of load_otb:
+    (url, text, 1, model), markdown stripped (strip_markdown) and cleaned by clean_text, in prompt_id order."""
+    shards = sorted((DATA / "openrouter" / name).glob("shard_*.parquet"))
+    texts = pd.read_parquet(shards, columns=["prompt_id", "url", "model", "title", "date", "category", "text"]).sort_values("prompt_id")
+    return [(row.url, clean_text(strip_markdown(row.text, row.title, row.date, row.category)), 1, row.model) for row in texts.itertuples()]

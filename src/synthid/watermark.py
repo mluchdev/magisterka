@@ -1,6 +1,6 @@
 from collections import deque
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 import torch.nn.functional as F
@@ -14,13 +14,9 @@ NGRAM_LEN, DEPTH = 5, 30  # library defaults: a token's g-values depend on it an
 HISTORY = 1024  # library default context_history_size: a context seen among the last 1024 is neither watermarked nor scored; 0 = no such check
 
 
-def processor(key: int, device: torch.device, ngram_len: int = NGRAM_LEN, history: int = HISTORY):
-    return logits_processing.SynthIDLogitsProcessor(ngram_len=ngram_len, depth=DEPTH, key=key, device=device, context_history_size=history)
-
-
-def key_seed(key: int, device: torch.device) -> torch.Tensor:
-    """The library's Threefry seed (2,) of a key, as SynthIDLogitsProcessor computes it."""
-    return hashing_function.threefry_seed(torch.tensor(key, device=device, dtype=torch.int64))
+def processor(key: int, device: torch.device, ngram_len: int = NGRAM_LEN, history: int = HISTORY, skip_first_ngram_calls: bool = True):
+    return logits_processing.SynthIDLogitsProcessor(ngram_len=ngram_len, depth=DEPTH, key=key, device=device, context_history_size=history,
+                                                    skip_first_ngram_calls=skip_first_ngram_calls)
 
 
 @dataclass
@@ -33,36 +29,43 @@ class Job:
     temperature: float
 
 
-class BatchWatermark:
-    """One library processor for a batch whose rows have their own keys and start at different steps (continuous batching).
-    One library call per step for all rows instead of one per row; per row it gives exactly what processor(key) would."""
+# ---- Generation. The library's own generate() only exists for GPT-2/Gemma, and transformers' generate(logits_processor=...)
+# would watermark BEFORE temperature and top-k, so the sampling loop is written here: per step and row
+# logits / temperature -> log-softmax -> top-40 -> library watermark -> sample.
+# Speed comes from continuous batching: up to batch_rows texts run at once, and when one ends the next job takes its row
+# right away. That needs a watermark whose rows can restart with a new key (Watermark) and a model cache whose rows can be
+# replaced by a new prompt (Batch).
 
-    def __init__(self, keys: list[int], device: torch.device, ngram_len: int, history: int):
-        self.processor = logits_processing.SynthIDLogitsProcessor(ngram_len=ngram_len, depth=DEPTH, device=device,
-                                                                  context_history_size=history, skip_first_ngram_calls=False)
-        # base_key (rows, 2) the library's base_key.expand(rows, 2) then gives every row its own key
-        self.processor.base_key = torch.stack([key_seed(key, device) for key in keys])
-        self.processor.state = self.processor._init_state(len(keys))  # created now, so every call appends the newest token
 
-    def reset_row(self, row: int, key: int):
-        """Row `row` starts a new text with `key`: empty context and history, as in a fresh processor."""
-        self.processor.base_key[row] = key_seed(key, self.processor.device)
+class Watermark:
+    """The library processor for a batch whose rows have their own keys and start at different steps, in ONE library call
+    per step (one call per row would cost ~4 ms x rows). Per row it gives exactly what a fresh processor(key) would."""
+
+    def __init__(self, rows: int, device: torch.device, ngram_len: int, history: int):
+        self.processor = processor(0, device, ngram_len, history, skip_first_ngram_calls=False)  # key 0: replaced per row in start_row
+        # the library hashes with base_key.expand(rows, 2), so a (rows, 2) base_key gives every row its own key
+        self.processor.base_key = torch.zeros(rows, 2, dtype=torch.int64, device=device)
+        self.processor.state = logits_processing.SynthIDState(rows, ngram_len, history, device)
+        self.steps = torch.zeros(rows, dtype=torch.long, device=device)  # tokens each row's text already has
+        self.watermarked = torch.zeros(rows, dtype=torch.bool, device=device)
+
+    def start_row(self, row: int, key: int, watermarked: bool):
+        """Row `row` begins a new text: its key, empty context and history, as in a fresh processor."""
+        self.processor.base_key[row] = hashing_function.threefry_seed(torch.tensor(key, device=self.steps.device))
         self.processor.state.context[row] = 0
         self.processor.state.context_history[row] = 0
+        self.steps[row] = 0
+        self.watermarked[row] = watermarked
 
-    def keep(self, rows: list[int]):
-        """Drop every row except `rows`."""
-        state = self.processor.state
-        self.processor.base_key, state.context, state.context_history = (
-            self.processor.base_key[rows], state.context[rows], state.context_history[rows]
-        )
-
-    def __call__(self, input_ids, scores, indices, steps: torch.LongTensor, watermarked: torch.BoolTensor) -> torch.FloatTensor:
-        """Candidate scores, watermarked for watermarked rows from their ngram_len-th token on (steps = tokens each row already has)."""
+    def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor, indices: torch.LongTensor) -> torch.FloatTensor:
+        """Candidate scores (rows, TOP_K), watermarked for watermarked rows from their ngram_len-th token on."""
         watermarked_scores = self.processor.watermark_candidates(input_ids, scores, indices)
-        warming = steps < self.processor.ngram_len - 1  # the library neither watermarks nor records a context before that token
-        self.processor.state.context_history[warming] = 0
-        return torch.where((watermarked & ~warming)[:, None], watermarked_scores, scores)
+        # a fresh processor skips its first ngram_len - 1 calls (no watermark, nothing recorded); the library can only do that
+        # for the whole batch, so it is done here per row: keep the plain scores and forget the context it just recorded
+        too_short = self.steps < self.processor.ngram_len - 1
+        self.processor.state.context_history.mul_(~too_short[:, None])
+        self.steps += 1
+        return torch.where((self.watermarked & ~too_short)[:, None], watermarked_scores, scores)
 
 
 def prefill(model, prompt_ids: list[int]) -> DynamicCache:
@@ -76,22 +79,34 @@ def prefill(model, prompt_ids: list[int]) -> DynamicCache:
 
 @dataclass
 class Batch:
-    """The running batch of continuous batching: cache, attention mask (rows, T), and which layers are attention / Mamba."""
+    """The model's memory of every row plus the attention mask (rows, T). Nemotron-H has two kinds of layers:
+    attention layers keep keys and values per token, (rows, heads, T, dim): every row is right-aligned and the columns before
+    its tokens are padding (mask 0); Mamba layers keep one fixed-size state per row, which a new prompt simply overwrites."""
     cache: DynamicCache
     mask: torch.LongTensor
-    attention: list[int]
-    mamba: list[int]
+    attention: list[int]  # numbers of the attention layers
+    mamba: list[int]  # numbers of the Mamba layers
+
+    @classmethod
+    def start(cls, model, rows: int, first: DynamicCache) -> "Batch":
+        """A batch of `rows` copies of the one-prompt cache `first`; put_row then gives every row its own prompt."""
+        kinds = model.config.layers_block_type
+        attention = [i for i, kind in enumerate(kinds) if kind == "full_attention"]
+        mamba = [i for i, kind in enumerate(kinds) if kind == "linear_attention"]
+        first.reorder_cache(torch.zeros(rows, dtype=torch.long, device=model.device))
+        length = first.layers[attention[0]].keys.shape[2]
+        return cls(first, torch.ones(rows, length, dtype=torch.long, device=model.device), attention, mamba)
 
     def put_row(self, row: int, solo: DynamicCache):
-        """Copy a one-prompt cache into `row`, right-aligned; the columns before it are padding (mask 0)."""
+        """Replace row `row` by the one-prompt cache `solo`, right-aligned; the row's old tokens become padding."""
         length, width = solo.layers[self.attention[0]].keys.shape[2], self.mask.shape[1]
-        if length > width:  # the new prompt is longer than every running row: widen the batch on the left
-            for layer in [self.cache.layers[i] for i in self.attention]:
+        if length > width:  # the new prompt is longer than the batch: widen it on the left
+            for i in self.attention:
+                layer = self.cache.layers[i]
                 layer.keys, layer.values = F.pad(layer.keys, (0, 0, length - width, 0)), F.pad(layer.values, (0, 0, length - width, 0))
             self.mask, width = F.pad(self.mask, (length - width, 0)), length
         for i in self.attention:
             layer, new = self.cache.layers[i], solo.layers[i]
-            layer.keys[row], layer.values[row] = 0, 0
             layer.keys[row, :, width - length:], layer.values[row, :, width - length:] = new.keys[0], new.values[0]
         for i in self.mamba:
             layer, new = self.cache.layers[i], solo.layers[i]
@@ -99,78 +114,81 @@ class Batch:
         self.mask[row] = 0
         self.mask[row, width - length:] = 1
 
-    def add_row(self, solo: DynamicCache):
-        """Append a new row holding a one-prompt cache."""
-        for layer in [self.cache.layers[i] for i in self.attention]:
-            layer.keys, layer.values = torch.cat([layer.keys, layer.keys[:1] * 0]), torch.cat([layer.values, layer.values[:1] * 0])
-        for layer in [self.cache.layers[i] for i in self.mamba]:
-            layer.conv_states[0] = torch.cat([layer.conv_states[0], layer.conv_states[0][:1] * 0])
-            layer.recurrent_states[0] = torch.cat([layer.recurrent_states[0], layer.recurrent_states[0][:1] * 0])
-        self.mask = torch.cat([self.mask, self.mask[:1] * 0])
-        self.put_row(len(self.mask) - 1, solo)
+    def clear_row(self, row: int):
+        """Turn the row's tokens into padding: a finished row with no job left runs idle until the batch ends, and trim can
+        then cut its old columns."""
+        self.mask[row] = 0
 
-    def keep(self, rows: list[int]):
-        """Drop every row except `rows` (layer by layer, so only one layer is ever copied twice in memory)."""
-        self.cache.reorder_cache(torch.tensor(rows, device=self.mask.device))
-        self.mask = self.mask[rows]
+    def step(self, model, input_ids: torch.LongTensor) -> torch.FloatTensor:
+        """One new token per row (rows, 1) -> next-token logits (rows, vocab)."""
+        self.mask = torch.cat([self.mask, torch.ones(len(self.mask), 1, dtype=torch.long, device=self.mask.device)], 1)
+        return model(input_ids, attention_mask=self.mask, past_key_values=self.cache, use_cache=True, logits_to_keep=1).logits[:, -1]
 
     def trim(self):
-        """Cut the leading columns that are padding in every row (a replaced row's old tokens), so T stays short."""
+        """Cut the leading columns that are padding in every row, so T stays short."""
         first = int(self.mask.any(0).nonzero()[0, 0])
-        for layer in [self.cache.layers[i] for i in self.attention]:
+        for i in self.attention:
+            layer = self.cache.layers[i]
             layer.keys, layer.values = layer.keys[:, :, first:], layer.values[:, :, first:]
         self.mask = self.mask[:, first:]
+
+
+@dataclass
+class Row:
+    job: Job
+    tokens: list[int] = field(default_factory=list)  # generated so far
+    done: bool = False  # finished and no job was left to take its place
 
 
 @torch.no_grad()
 def generate(model, jobs: list[Job], n_tokens: int, eos_token_id: int, batch_rows: int,
              ngram_len: int = NGRAM_LEN, history: int = HISTORY) -> Iterator[tuple[Job, list[int]]]:
-    """Sample every job with continuous batching (up to batch_rows rows at once; a finished row's slot takes the next job)
-    from a Nemotron-H causal LM. Per step and row: logits / temperature -> log-softmax -> top-40 -> watermark (if the job is
-    watermarked) -> sample. Yields (job, its new tokens before EOS, at most n_tokens) in the order the rows finish."""
+    """Sample every job from a Nemotron-H causal LM with continuous batching. Yields (job, its new tokens before EOS, at most
+    n_tokens) in the order the texts finish."""
     device = model.device
-    types = model.config.layers_block_type
     waiting = deque(jobs)
-    active = [waiting.popleft() for _ in range(min(batch_rows, len(waiting)))]
+    n_rows = min(batch_rows, len(jobs))
     # A row's cache holds its prompt without the last token: that token is the row's first input of the batched step.
-    first = prefill(model, active[0].prompt_ids[:-1])
-    batch = Batch(first, torch.ones(1, len(active[0].prompt_ids) - 1, dtype=torch.long, device=device),
-                  [i for i, kind in enumerate(types) if kind == "full_attention"], [i for i, kind in enumerate(types) if kind == "linear_attention"])
-    for job in active[1:]:
-        batch.add_row(prefill(model, job.prompt_ids[:-1]))
-    watermark = BatchWatermark([job.key for job in active], device, ngram_len, history)
-    inputs, generated = [job.prompt_ids[-1] for job in active], [[] for _ in active]
-    while active:
-        batch.mask = torch.cat([batch.mask, torch.ones(len(active), 1, dtype=torch.long, device=device)], 1)
+    batch = Batch.start(model, n_rows, prefill(model, jobs[0].prompt_ids[:-1]))
+    watermark = Watermark(n_rows, device, ngram_len, history)
+    temperatures = torch.ones(n_rows, 1, device=device)
+
+    def start_job(index: int, job: Job) -> Row:
+        batch.put_row(index, prefill(model, job.prompt_ids[:-1]))
+        watermark.start_row(index, job.key, job.watermarked)
+        temperatures[index] = job.temperature
+        return Row(job)
+
+    rows = [start_job(index, waiting.popleft()) for index in range(n_rows)]
+    inputs = [row.job.prompt_ids[-1] for row in rows]
+    while True:
         input_ids = torch.tensor(inputs, device=device)[:, None]
-        logits = model(input_ids, attention_mask=batch.mask, past_key_values=batch.cache, use_cache=True, logits_to_keep=1).logits[:, -1]
-        temperatures = torch.tensor([job.temperature for job in active], device=device)[:, None]
+        logits = batch.step(model, input_ids)
         candidates = (logits.float() / temperatures).log_softmax(-1).topk(TOP_K)
-        scores = watermark(input_ids, candidates.values, candidates.indices, torch.tensor([len(tokens) for tokens in generated], device=device),
-                           torch.tensor([job.watermarked for job in active], device=device))
+        scores = watermark(input_ids, candidates.values, candidates.indices)
         inputs = candidates.indices.gather(1, torch.multinomial(scores.softmax(-1), 1))[:, 0].tolist()
-        finished = []
-        for row, token in enumerate(inputs):
+        any_finished = False
+        for index, (row, token) in enumerate(zip(rows, inputs)):
+            if row.done:
+                continue
             if token != eos_token_id:
-                generated[row].append(token)
-            if token == eos_token_id or len(generated[row]) == n_tokens:
-                finished.append(row)
-        for row in finished:
-            yield active[row], generated[row]
-        refilled, dropped = finished[:len(waiting)], finished[len(waiting):]  # a finished slot takes a new job while jobs are left
-        for row in refilled:
-            job = waiting.popleft()
-            batch.put_row(row, prefill(model, job.prompt_ids[:-1]))
-            watermark.reset_row(row, job.key)
-            active[row], generated[row], inputs[row] = job, [], job.prompt_ids[-1]
-        if dropped:
-            rows = [row for row in range(len(active)) if row not in dropped]
-            batch.keep(rows)
-            watermark.keep(rows)
-            active, generated, inputs = [active[row] for row in rows], [generated[row] for row in rows], [inputs[row] for row in rows]
-        if finished and active:
+                row.tokens.append(token)
+            if token == eos_token_id or len(row.tokens) == n_tokens:
+                yield row.job, row.tokens
+                any_finished = True
+                if waiting:
+                    rows[index] = start_job(index, waiting.popleft())
+                    inputs[index] = rows[index].job.prompt_ids[-1]
+                else:
+                    row.done = True
+                    batch.clear_row(index)
+        if all(row.done for row in rows):
+            return
+        if any_finished:
             batch.trim()
 
+
+# ---- Detection
 
 
 def p_values(token_ids: torch.LongTensor, key: int, ngram_len: int = NGRAM_LEN, history: int = HISTORY) -> list[float]:
@@ -180,10 +198,11 @@ def p_values(token_ids: torch.LongTensor, key: int, ngram_len: int = NGRAM_LEN, 
     return detector.p_value(token_ids).tolist()
 
 
-def prefix_p_values(token_ids: list[int], key: int, lengths: list[int], device: torch.device, ngram_len: int = NGRAM_LEN) -> list[float]:
+def prefix_p_values(token_ids: list[int], key: int, lengths: list[int], device: torch.device, ngram_len: int = NGRAM_LEN,
+                    history: int = HISTORY) -> list[float]:
     """Frequentist p-value (the library detector's binomial test) of the first n tokens for every n in lengths, from ONE g-value
     computation of the whole text: a position's g-values and mask depend only on it and the tokens before it."""
-    g_values, mask = processor(key, device, ngram_len).compute_g_values_and_mask(torch.tensor([token_ids], device=device), eos_token_id=-1)
+    g_values, mask = processor(key, device, ngram_len, history).compute_g_values_and_mask(torch.tensor([token_ids], device=device), eos_token_id=-1)
     ones = (g_values[0] * mask[0, :, None]).sum(-1).cumsum(0).cpu().numpy()  # g-value ones up to positions ngram_len-1 ... n-1
     trials = mask[0].cumsum(0).cpu().numpy() * g_values.shape[-1]
     last = [n - ngram_len for n in lengths]  # g-value index of token n-1, the last one inside the first n tokens

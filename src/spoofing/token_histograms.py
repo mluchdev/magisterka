@@ -17,9 +17,9 @@ import transformers
 from scipy.stats import spearmanr
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
-from common import OBSERVER_MODEL
-from data.spoof_data import EWS, RUN, STUDENT, VICTIM_KEY, VICTIM_TEMPERATURE, WATERMARK_NGRAM, read_victim
+from common import DATA, OBSERVER_MODEL
 from data.watermark_data import read_watermarked
+from spoofing.commons import STUDENT, VICTIM_KEY, VICTIM_TEMPERATURE, WATERMARK_NGRAM, read_victim
 from spoofing.distill import CUTOFF
 from spoofing.ews import D0_FACTORS, FORMULAS, EWSBias, EWSTable
 from spoofing.student import chat_prompt, load_student, news_chat
@@ -33,7 +33,7 @@ OLD_SYSTEM_PROMPT = "seasoned journalist"  # the first database pairs had a syst
 ALPHA = 2.5
 THRESHOLD = 0.5  # g = 1 if the token's mean g-value is above this, else 0
 BINS = 50
-OUT = RUN / "token_histograms"
+OUT = DATA / "ditto_all_contexts/llama-3.2-1b_lr1e-4_3ep/token_histograms"
 # the victim key, then keys that watermarked nothing: the same statistics under them are what no signal looks like
 KEYS = [VICTIM_KEY + k for k in range(21)]
 G_COLUMNS = ["mean_g"] + [f"mean_g_wrong_{k}" for k in range(1, len(KEYS))]  # mean g under each of KEYS: 0/30 ... 30/30
@@ -158,7 +158,7 @@ def text_values(row, tokenizer, nemotron, model, ews: EWSBias) -> TextValues:
     token = torch.tensor(tokens)[llama]
     previous = torch.tensor(tokens)[llama - 1]
     global_part = ews.global_bias[token]
-    local_part = ews.local_bias[ews.rows[previous], token]
+    local_part = ews.local_of(previous, token)
     mean_g, scored = g_values_under_keys(row.token_ids)
     g_rows = victim.numpy() - 1  # those arrays start at token 1
 
@@ -288,7 +288,7 @@ def main():
     """Prints the tables and writes the figures to OUT/<set>/<all_positions | synthid_original>/."""
     tokenizer = transformers.AutoTokenizer.from_pretrained(STUDENT)
     nemotron = transformers.AutoTokenizer.from_pretrained(OBSERVER_MODEL)
-    ews = EWSBias(EWSTable.load(EWS), ALPHA, torch.device("cpu"))
+    ews = EWSBias(EWSTable.load(DATA / "ditto_all_contexts/llama-3.2-1b_lr1e-4_3ep/ews.pt"), ALPHA, torch.device("cpu"))
     model = load_student(torch.float32)
     for name in SETS:
         print(name, flush=True)

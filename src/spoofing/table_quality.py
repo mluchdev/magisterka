@@ -7,11 +7,12 @@ import transformers
 from scipy.stats import spearmanr
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
-from data.spoof_data import EWS, EWS_COUNTS, STUDENT
+from common import DATA
+from spoofing.commons import STUDENT
 from spoofing.ews import EWSTable
 from spoofing.oracle import TrueSignal
 
-TABLES = {"ditto (M_S vs M_O)": EWS, "counts (victim texts vs M_O)": EWS_COUNTS}
+TABLES = {"ditto (M_S vs M_O)": DATA / "ditto_all_contexts/llama-3.2-1b_lr1e-4_3ep/ews.pt", "counts (victim texts vs M_O)": DATA / "ditto_all_contexts/llama-3.2-1b_lr1e-4_3ep/ews_counts.pt"}
 DEVICE = torch.device("cuda")
 
 
@@ -40,7 +41,7 @@ def compare(name: str, table: EWSTable, signal: TrueSignal) -> dict:
 
 def main():
     tokenizer = transformers.AutoTokenizer.from_pretrained(STUDENT)
-    vocab = len(EWSTable.load(EWS).d0)  # the student's vocabulary size
+    vocab = len(EWSTable.load(TABLES["ditto (M_S vs M_O)"]).d0)  # the student's vocabulary size
     signal = TrueSignal(tokenizer, vocab, DEVICE)
     rows = []
     for name, path in TABLES.items():

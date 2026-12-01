@@ -21,23 +21,22 @@ def detect(attacked: pd.DataFrame, originals: pd.DataFrame, tokenizer, device) -
     rows = []
     for row in attacked.merge(originals, on="text_id").itertuples():
         ids = tokenizer(row.text, add_special_tokens=False).input_ids
-        rows.append({"text_id": row.text_id, "prompt_id": row.prompt_id, "source": row.source, "watermarked": row.watermarked,
-                     "temperature": row.temperature, "n_edits": row.n_edits, "original_tokens": len(row.token_ids), "n_tokens": len(ids),
-                     "p_value": p_values(torch.tensor([ids], device=device), int(row.key))[0], "surviving": surviving(row, ids)})
+        rows.append({"text_id": row.text_id, "prompt_id": row.prompt_id, "source": row.source, "watermarked": row.watermarked, "temperature": row.temperature, "n_edits": row.n_edits, "original_tokens": len(row.token_ids), "n_tokens": len(ids), "p_value": p_values(torch.tensor([ids], device=device), int(row.key))[0], "surviving": surviving(row, ids)})
     return pd.DataFrame(rows)
 
 
 def summarize(results: pd.DataFrame) -> pd.DataFrame:
-    """One row per attack: watermarked texts (positives) vs twins under the same attack (negatives), score = -log10 p;
-    human texts (with the pair's key) only give their own false-positive share."""
+    """One row per attack: watermarked texts (positives) vs twins under the same attack (negatives), score = -log10 p; human texts (with the pair's key) only give their own false-positive share."""
     summary = []
     for name, attacked in results.groupby("attack", sort=False):
         group, humans = attacked[attacked.source != "human"], attacked[attacked.source == "human"]
         is_watermarked = group.watermarked.to_numpy().astype(int)
         score = -np.log10(group.p_value.clip(lower=1e-300).to_numpy())
         watermarked, twins = group[group.watermarked], group[~group.watermarked]
-        summary.append({"attack": name, "auroc": auroc(is_watermarked, score), "tpr_at_1%fpr": tpr_at_fpr(is_watermarked, score, 0.01),
-                        "tpr_at_0.1%fpr": tpr_at_fpr(is_watermarked, score, 0.001),
+        has_twins = len(twins) > 0  # retranslation_zh holds only watermarked texts: no negatives for AUROC/TPR, they stay NaN
+        summary.append({"attack": name, "auroc": auroc(is_watermarked, score) if has_twins else np.nan,
+                        "tpr_at_1%fpr": tpr_at_fpr(is_watermarked, score, 0.01) if has_twins else np.nan,
+                        "tpr_at_0.1%fpr": tpr_at_fpr(is_watermarked, score, 0.001) if has_twins else np.nan,
                         "watermarked_p<0.01": (watermarked.p_value < 0.01).mean(), "twins_p<0.01": (twins.p_value < 0.01).mean(),
                         "humans_p<0.01": (humans.p_value < 0.01).mean(),
                         "watermarked_median_p": watermarked.p_value.median(), "watermarked_surviving": watermarked.surviving.mean(),

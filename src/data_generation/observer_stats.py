@@ -9,7 +9,7 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).parent.parent))  # flat modules in src/
 from common import DATA, SPLITS
-from data.observer_data import OBS_DIR, read_index
+from data.observer_data import read_arrays, read_index
 
 OUT = DATA / "figures"
 BUCKETS = ["top-1", "2-5", "6-10", "11-20", ">20"]
@@ -41,11 +41,11 @@ def text_stats(a):
 
 def main(split):
     OUT.mkdir(parents=True, exist_ok=True)
-    idx, arr = read_index(split), np.load(OBS_DIR / f"{split}.npy", mmap_mode="r")
+    idx, arrays = read_index(split), read_arrays(split)
     groups = sorted(set(idx.group))
     rows, gaps = [], {g: np.zeros(len(GAP_BINS) - 1) for g in groups}
     for r in idx.itertuples():
-        st, gh = text_stats(np.asarray(arr[r.row_start:r.row_end]))
+        st, gh = text_stats(np.asarray(arrays[r.file][r.row_start:r.row_end]))
         rows.append(st)
         gaps[r.group] += gh
     df = pd.concat([idx[["text_id", "group", "label"]], pd.DataFrame(rows)], axis=1)

@@ -20,6 +20,7 @@ dependencies = [
     "packaging>=26.3",
     "peft>=0.22.0",
     "requests>=2.34.2",
+    "scikit-learn>=1.9.1",
     "setuptools>=84.2.1",
     "synthid-text",
     "torch>=2.14.1",

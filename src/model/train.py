@@ -5,9 +5,10 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 import wandb
+from sklearn.metrics import accuracy_score, balanced_accuracy_score, recall_score, roc_auc_score
 
 sys.path.insert(0, str(Path(__file__).parent.parent))  # flat modules in src/
-from common import auroc, tpr_at_fpr
+from common import tpr_at_fpr
 from data.observer_data import TokenDataset
 from model.mamba_detector import MambaDetector
 
@@ -19,14 +20,25 @@ CFG = dict(split="test",  # the only split with observer output so far
 def metrics(model, loader, groups):
     """Class accuracy / recall, plus human vs machine from the same softmax: score = log P(machine) - log P(human)."""
     model.eval()
-    out = [(model(x.cuda(), cu.cuda()).float().cpu(), g) for x, cu, g in loader]
-    l, g = (torch.cat(t) for t in zip(*out))
-    logp, g, h = torch.log_softmax(l, 1).numpy(), g.numpy(), groups.index("human")
-    pred, y = logp.argmax(1), (g != h).astype(int)
-    s = np.logaddexp.reduce(np.delete(logp, h, 1), 1) - logp[:, h]
-    rec = {f"recall/{n}": (pred[g == c] == c).mean() for c, n in enumerate(groups)}
-    return dict(acc=(pred == g).mean(), balanced_acc=np.mean(list(rec.values())), binary_acc=((pred != h) == y).mean(),
-                auroc=auroc(y, s), tpr_at_1fpr=tpr_at_fpr(y, s), **rec)
+    logits, classes = [], []
+    for x, cu_seqlens, g in loader:
+        logits.append(model(x.cuda(), cu_seqlens.cuda()).float().cpu())
+        classes.append(g)
+    log_probs = torch.log_softmax(torch.cat(logits), 1).numpy()
+    classes = torch.cat(classes).numpy()
+    predicted = log_probs.argmax(1)
+
+    human = groups.index("human")
+    is_machine = classes != human
+    machine_score = np.logaddexp.reduce(np.delete(log_probs, human, 1), 1) - log_probs[:, human]
+
+    recalls = recall_score(classes, predicted, labels=range(len(groups)), average=None, zero_division=np.nan)
+    return dict(acc=accuracy_score(classes, predicted),
+                balanced_acc=balanced_accuracy_score(classes, predicted),
+                binary_acc=accuracy_score(is_machine, predicted != human),
+                auroc=roc_auc_score(is_machine, machine_score),
+                tpr_at_1fpr=tpr_at_fpr(is_machine.astype(int), machine_score),
+                **{f"recall/{name}": recall for name, recall in zip(groups, recalls)})
 
 
 def main():

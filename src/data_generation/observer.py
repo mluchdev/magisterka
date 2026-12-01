@@ -26,11 +26,13 @@ from vllm import LLM, SamplingParams
 
 sys.path.insert(0, str(Path(__file__).parent.parent))  # flat modules in src/
 from common import DATA, OBSERVER_MODEL, WRAP
-from data_generation.openturingbench import load_otb
+from data.observer_data import OPENROUTER_OBSERVED
+from data_generation.openturingbench import load_openrouter, load_otb
 
 csv.field_size_limit(sys.maxsize)
 OUT = DATA / "observer"
-SPLITS_TO_OBSERVE = ["test"]  # the whole train split would take days; add "val" / "train" when needed
+SPLITS_TO_OBSERVE = []  # OTB splits ("test" stopped 2026-11-30 at 1253+ texts); the whole train split would take days
+OPENROUTER_INTO = "test"  # every text of OPENROUTER_OBSERVED (all OTB splits mixed) -> data/observer/test_<name>.*
 TOP_K, MAX_TEXT_TOKENS, MAX_SUMMARY_TOKENS, SAVE_EVERY_S, PRINT_EVERY, SEED = 20, 5000, 400, 300, 64, 0
 API_URL, API_MODEL = "https://integrate.api.nvidia.com/v1", "nvidia/nemotron-3-ultra-550b-a55b"
 API_WORKERS, REQUESTS_PER_MINUTE = 16, 60  # the fastest pace; measured: 60/min gave no 429 on a quiet day
@@ -235,11 +237,18 @@ def run(name, rows, observer):
         if store.rows:
             store.save()
             print("saved", store.npy, flush=True)
+    if interrupted:  # Ctrl+C stops the whole script, not only this file
+        sys.exit(130)
 
 
 def main():
-    """Every text of each split in SPLITS_TO_OBSERVE -> data/observer/<split>.* (resumes where the saved files end)."""
+    """Every OpenRouter text (OPENROUTER_OBSERVED) -> data/observer/<OPENROUTER_INTO>_<name>.*, then every text of each split
+    in SPLITS_TO_OBSERVE -> data/observer/<split>.* (resumes where the saved files end)."""
     observer = Observer()
+    for name in OPENROUTER_OBSERVED:
+        items = load_openrouter(name)
+        order = random.Random(SEED).sample(range(len(items)), len(items))  # fixed order: any prefix is a random sample
+        run(f"{OPENROUTER_INTO}_{name}", [(f"{name}_{n}", *items[o]) for n, o in enumerate(order)], observer)
     for split in SPLITS_TO_OBSERVE:
         items = load_otb(split)
         order = random.Random(SEED).sample(range(len(items)), len(items))  # fixed order: any prefix is a random sample

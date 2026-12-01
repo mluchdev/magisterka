@@ -6,11 +6,12 @@ import transformers
 from peft import PeftModel
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
-from data.spoof_data import CHAT_DATE, STUDENT, STUDENT_DIR
+from common import DATA
 from data_generation.watermarked_texts import USER
+from spoofing.commons import CHAT_DATE, STUDENT
 
 EPOCHS = 3  # epochs distill.py trains; everything else loads the adapter of the last one
-ADAPTER = STUDENT_DIR / f"epoch_{EPOCHS}"  # the trained student M_S; adapter off = the original M_O
+ADAPTER = DATA / f"ditto_all_contexts/llama-3.2-1b_lr1e-4_3ep/student/epoch_{EPOCHS}"  # the trained student M_S; adapter off = the original M_O
 
 
 def load_student(dtype: torch.dtype) -> PeftModel:

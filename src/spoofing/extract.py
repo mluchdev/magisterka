@@ -8,9 +8,12 @@ import torch
 import transformers
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
-from data.spoof_data import EWS, STUDENT
+from common import DATA
 from spoofing.ews import MIN_FREQUENCY, bias, build_table, context_counts, mean_probabilities, read_victim_tokens
+from spoofing.commons import STUDENT
 from spoofing.student import load_student
+
+EWS = DATA / "ditto_all_contexts/llama-3.2-1b_lr1e-4_3ep/ews.pt"
 
 
 def main():

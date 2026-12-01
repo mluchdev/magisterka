@@ -13,7 +13,8 @@ import transformers
 from peft import LoraConfig, PeftModel, get_peft_model
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
-from data.spoof_data import END_OF_TURN, STUDENT, STUDENT_DIR, read_victim, training_texts
+from common import DATA
+from spoofing.commons import END_OF_TURN, STUDENT, read_victim, training_texts
 from spoofing.student import EPOCHS, chat_prompt, news_chat
 
 CUTOFF = 1024  # tokens per example (prompt + article + end token); longer ones are cut
@@ -27,6 +28,7 @@ LORA = LoraConfig(r=8, lora_alpha=16, lora_dropout=0.0, target_modules="all-line
 VAL_SHARE = 0.1  # training texts kept out for the validation loss (DITTO repo: val_size 0.1)
 CHECKPOINT_STEPS = 100  # optimizer steps between checkpoints (and validation losses)
 SEED = 0
+STUDENT_DIR = DATA / "ditto_all_contexts/llama-3.2-1b_lr1e-4_3ep/student"  # LoRA adapters (epoch_<k>/) and checkpoints
 
 
 @dataclass

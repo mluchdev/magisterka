@@ -8,9 +8,9 @@ import transformers
 from scipy.stats import kstest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
-from common import OBSERVER_MODEL
-from data.spoof_data import RUN, VICTIM_KEY, WATERMARK_NGRAM, read_spoofed, read_victim
+from common import DATA, OBSERVER_MODEL
 from data.watermark_data import read_watermarked
+from spoofing.commons import VICTIM_KEY, WATERMARK_NGRAM, read_victim
 from synthid.watermark import HISTORY, p_values, processor
 
 DEVICE = torch.device("cpu")
@@ -110,12 +110,12 @@ def main():
     tokenizer = transformers.AutoTokenizer.from_pretrained(OBSERVER_MODEL)
     victim = read_victim(["text_id", "text", "held_out"])
     scores = [score(victim[victim.held_out], "genuine", tokenizer, WRONG_KEYS)]
-    for config, texts in read_spoofed().groupby("config", sort=False):
+    for config, texts in pd.read_parquet(sorted((DATA / "ditto_all_contexts/llama-3.2-1b_lr1e-4_3ep/spoofed").glob("*.parquet"))).groupby("config", sort=False):
         scores.append(score(texts, config, tokenizer, WRONG_KEYS))
     # the null (30k texts) gets no wrong keys: under VICTIM_KEY it already is a wrong-key score of natural text
     scores.append(score(read_watermarked(["text_id", "text"]), "null", tokenizer, []))
     results = pd.concat(scores, ignore_index=True)
-    results.to_parquet(RUN / "detection.parquet")
+    results.to_parquet(DATA / "ditto_all_contexts/llama-3.2-1b_lr1e-4_3ep/detection.parquet")
 
     summary = summarize(results)
     with pd.option_context("display.width", 250, "display.max_columns", 30, "display.float_format", "{:.3g}".format):

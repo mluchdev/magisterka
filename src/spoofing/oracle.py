@@ -6,7 +6,7 @@ import transformers
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from common import OBSERVER_MODEL
-from data.spoof_data import VICTIM_KEY, WATERMARK_HISTORY, WATERMARK_NGRAM
+from spoofing.commons import VICTIM_KEY, WATERMARK_HISTORY, WATERMARK_NGRAM
 from spoofing.ews import EWSTable, prefix_rows
 from synthid.watermark import processor
 
