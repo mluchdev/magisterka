@@ -10,7 +10,7 @@ SPLIT = "test"  # every data/attacks/<SPLIT>_*.jsonl is observed
 
 
 def main():
-    """Nemotron observer on data/attacks/<SPLIT>_<attack>.jsonl -> data/observer/<SPLIT>_atk_<attack>.* (vLLM venv; Nano 4B summaries + Ultra API scores, $NVIDIA_API_KEY)."""
+    """Nemotron observer on data/attacks/<SPLIT>_<attack>.jsonl -> data/observer/<SPLIT>_atk_<attack>.* (vLLM venv, local Nano 4B)."""
     obs = Observer()
     for path in sorted((DATA / "attacks").glob(f"{SPLIT}_*.jsonl")):
         rows = [json.loads(l) for l in path.read_text().splitlines()]

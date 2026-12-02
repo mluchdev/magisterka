@@ -12,9 +12,7 @@ from synthid.watermark import processor
 
 
 def victim_token_ids(tokenizer, vocab: int) -> torch.Tensor:
-    """The student (Llama) and the victim (Nemotron) give the same text different token numbers (" the" is 279 and 1278), and
-    the watermark's g-values are computed from the victim's numbers. Returns (vocab,): student token -> victim token with the
-    same text, -1 if the victim has no single token for it (45% of the vocabulary, 4.5% of the tokens in real victim texts)."""
+    """ Nemotron and Llama has different tokenizers """
     victim_tokenizer = transformers.AutoTokenizer.from_pretrained(OBSERVER_MODEL)
     special = set(tokenizer.all_special_ids) | set(tokenizer.added_tokens_decoder)
     tokens = [token for token in range(vocab) if token not in special]
@@ -34,16 +32,14 @@ class TrueSignal:
     token v: mean of the 30 g-values of (u, v) minus 0.5; positive = the watermark favours v after u. u, v are student tokens."""
 
     def __init__(self, tokenizer, vocab: int, device: torch.device):
-        """tokenizer: the student's.
-        vocab: size of the student model's output (128,256), larger than the number of real tokens."""
+        """tokenizer: the student's. vocab: size of the student model's output (128,256), larger than the number of real tokens."""
         self.victim_ids = victim_token_ids(tokenizer, vocab).to(device)
         all_tokens = torch.arange(vocab, device=device)
         self.known_tokens = all_tokens[self.victim_ids >= 0]  # the student tokens that have a victim token
         self.processor = processor(VICTIM_KEY, device, WATERMARK_NGRAM, WATERMARK_HISTORY)
 
     def pairs(self, previous: torch.Tensor, following: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """previous, following: (pairs,), pair i is (previous[i], following[i]). Returns (pairs,) the value of every pair, and
-        (pairs,) whether both tokens have a victim token (if not, the value is 0)."""
+        """previous, following: (pairs,), pair i is (previous[i], following[i]). Returns (pairs,) the value of every pair, and (pairs,) whether both tokens have a victim token (if not, the value is 0)."""
         victim_previous = self.victim_ids[previous]
         victim_following = self.victim_ids[following]
         known = (victim_previous >= 0) & (victim_following >= 0)
