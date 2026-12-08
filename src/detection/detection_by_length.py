@@ -13,7 +13,7 @@ import transformers
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from attack.raid import ATTACKS
 from common import OBSERVER_MODEL, auroc, tpr_at_fpr
-from data.watermark_data import ATTACKED, FIGURES, RETRANSLATION, read_watermarked
+from data.watermark_data import ATTACKED, ATTACKED_RESULTS, WATERMARKED_RESULTS, RETRANSLATION, read_watermarked
 from detection.attack_texts import STACK_NAMES
 from detection.plot_roc import GRID, HIGHLIGHT, INK, MUTED, OTHER, TEMPERATURES
 from synthid.watermark import prefix_p_values
@@ -97,11 +97,11 @@ def plot(table: pd.DataFrame, panels: list[tuple[str, str, str]], path: Path, ba
 
 
 def main():
-    """Detection quality vs text length for no attack and every attack on disk -> ATTACKED/detection_by_length.csv and, each with
-    the standard error as dashed lines and as a band (two looks of the same numbers), FIGURES/detection_by_length_{dashed,band}.png
+    """Detection quality vs text length for no attack and every attack on disk -> ATTACKED_RESULTS/detection_by_length.csv and, each with
+    the standard error as dashed lines and as a band (two looks of the same numbers), WATERMARKED_RESULTS/detection_by_length_{dashed,band}.png
     (AUROC and TPR, all temperatures) and detection_by_length_temperature_{dashed,band}.png (TPR per temperature)."""
-    ATTACKED.mkdir(parents=True, exist_ok=True)
-    FIGURES.mkdir(parents=True, exist_ok=True)
+    ATTACKED_RESULTS.mkdir(parents=True, exist_ok=True)
+    WATERMARKED_RESULTS.mkdir(parents=True, exist_ok=True)
     plt.rcParams.update({"font.family": "sans-serif", "figure.facecolor": "#fcfcfb", "axes.facecolor": "#fcfcfb"})
     tokenizer = transformers.AutoTokenizer.from_pretrained(OBSERVER_MODEL)
     database = read_watermarked(["text_id", "source", "watermarked", "temperature", "key", "text"]).query("source != 'human'")  # = ROC figures
@@ -116,12 +116,12 @@ def main():
         print(f"{name}: {len(texts)} texts scored", flush=True)
     table = pd.concat(tables, ignore_index=True)[["attack", "temperature", "n_tokens", "n_watermarked", "n_twins", "auroc", "auroc_se",
                                                   "tpr_at_fpr", "tpr_at_fpr_se"]]
-    table.to_csv(ATTACKED / "detection_by_length.csv", index=False)
+    table.to_csv(ATTACKED_RESULTS / "detection_by_length.csv", index=False)
     for band, look in [(False, "dashed"), (True, "band")]:
         plot(table, [("all", "auroc", "AUROC, all temperatures"), ("all", "tpr_at_fpr", f"TPR at {FPR:.0%} FPR, all temperatures")],
-             FIGURES / f"detection_by_length_{look}.png", band)
+             WATERMARKED_RESULTS / f"detection_by_length_{look}.png", band)
         plot(table, [(temperature, "tpr_at_fpr", f"temperature {temperature}") for temperature in TEMPERATURES],
-             FIGURES / f"detection_by_length_temperature_{look}.png", band)
+             WATERMARKED_RESULTS / f"detection_by_length_temperature_{look}.png", band)
     with pd.option_context("display.width", 200, "display.float_format", "{:.3f}".format):
         print(table[table.temperature == "all"].to_string(index=False))
 

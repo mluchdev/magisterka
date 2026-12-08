@@ -11,10 +11,9 @@ import torch
 import transformers
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
-from common import DATA
 from data.watermark_data import read_watermarked
-from spoofing.commons import COUNT_BEFORES, MIN_PAIR_COUNTS, REFUSALS, STUDENT, read_victim, training_texts
-from spoofing.ews import TOP, EWSTable, bias, prefix_rows, prefix_weights
+from spoofing.bias_table import TOP, BiasTable, bias, prefix_rows, prefix_weights
+from spoofing.commons import ATTACKER, COUNT_BEFORES, MIN_PAIR_COUNTS, REFUSALS, SPOOFING, read_corpus, training_texts
 
 CHUNK = 200  # positions turned into probabilities at once: 200 x 128k vocabulary in float32 = 0.1 GB
 
@@ -41,8 +40,8 @@ def tokenize(tokenizer, texts) -> list[list[int]]:
 
 
 def unwatermarked_texts():
-    """The unwatermarked Nemotron news of the watermarked database (the twins), same prompt style as the victim's texts. The test
-    split is left out: spoof.py takes its prompts from it."""
+    """The unwatermarked Nemotron news of the watermarked database (the twins), same prompt style as the victim's texts, test split left
+    out."""
     texts = read_watermarked(["source", "split", "finish_reason", "text"])
     wanted = (texts.source == "twin") & (texts.split != "test") & (texts.finish_reason == "eos")
     refusal = texts.text.str.lstrip().str.startswith(REFUSALS)
@@ -50,7 +49,7 @@ def unwatermarked_texts():
 
 
 def count_followers(texts: list[list[int]]) -> dict[int, Counter]:
-    """texts: lists of student tokens. Returns u -> Counter of the tokens that follow u."""
+    """texts: lists of attacker tokens. Returns u -> Counter of the tokens that follow u."""
     followers = defaultdict(Counter)
     for tokens in texts:
         for previous, following in zip(tokens, tokens[1:]):
@@ -60,7 +59,7 @@ def count_followers(texts: list[list[int]]) -> dict[int, Counter]:
 
 def victim_counts(followers: dict[int, Counter], vocab: int) -> VictimCounts:
     """followers: count_followers of the victim's texts.
-    vocab: size of the student model's output."""
+    vocab: size of the attacker model's output."""
     prefixes = sorted(followers)
     tokens = np.zeros((len(prefixes), TOP), dtype=np.int64)
     counts = np.zeros((len(prefixes), TOP), dtype=np.float32)
@@ -96,10 +95,10 @@ def text_shares(followers: dict[int, Counter], victim: VictimCounts) -> Shares:
 
 @torch.no_grad()
 def model_shares(model, texts: list[list[int]], victim: VictimCounts) -> Shares:
-    """"before" from the original model M_O: its mean probability of v over the positions of the victim's texts that follow u.
+    """"before" from the attacker's model: its mean probability of v over the positions of the victim's texts that follow u.
     Only the TOP pairs of every prefix are summed: all pairs of all prefixes would take 22 GB.
 
-    texts: the victim's texts in student tokens, the same ones `victim` was counted from."""
+    texts: the victim's texts in attacker tokens, the same ones `victim` was counted from."""
     rows = prefix_rows(victim.prefixes.cuda(), model.config.vocab_size)
     candidates = torch.cat([victim.tokens, torch.zeros_like(victim.tokens[:1])]).cuda()  # a last row for rows' "no prefix"
     total = torch.zeros(model.config.vocab_size, dtype=torch.float64, device="cuda")
@@ -113,14 +112,14 @@ def model_shares(model, texts: list[list[int]], victim: VictimCounts) -> Shares:
             total += probabilities.sum(0)
             listed.index_add_(0, row, probabilities.gather(1, candidates[row]).double())
         if number % 500 == 0:
-            print(f"M_O: {number}/{len(texts)} texts", flush=True)
+            print(f"model: {number}/{len(texts)} texts", flush=True)
     total = total.cpu()
     means = listed[:-1].cpu() / victim.prefix_counts[:, None]
     return Shares((total / total.sum()).float(), means.float())
 
 
-def count_table(victim: VictimCounts, before: Shares, min_count: int) -> EWSTable:
-    """The DITTO formula with "after" = how often the token really follows in the victim's texts.
+def count_table(victim: VictimCounts, before: Shares, min_count: int) -> BiasTable:
+    """bias_table.bias with "after" = how often the token really follows in the victim's texts.
 
     victim: the victim's counts.
     before: the same shares without the watermark.
@@ -130,15 +129,15 @@ def count_table(victim: VictimCounts, before: Shares, min_count: int) -> EWSTabl
     d1 = bias(victim.counts / victim.prefix_counts[:, None], before.pairs)
     d1 = torch.where(victim.counts >= min_count, d1, 0)
     weights = prefix_weights((victim.prefix_counts / n_positions).numpy())
-    return EWSTable(d0, victim.prefixes, victim.tokens, d1, weights)
+    return BiasTable(d0, victim.prefixes, victim.tokens, d1, weights)
 
 
 def main():
-    """The EWS without a trained student, from the full victim texts and with every token as a prefix: one table per "before"
-    source (COUNT_BEFORES) and minimum pair count (MIN_PAIR_COUNTS) -> data/ditto_all_contexts/llama-3.2-1b_lr1e-4_3ep/ews_counts_full_<before>_min<min count>.pt."""
-    tokenizer = transformers.AutoTokenizer.from_pretrained(STUDENT)
-    model = transformers.AutoModelForCausalLM.from_pretrained(STUDENT, dtype=torch.float32, device_map="cuda").eval()
-    texts = tokenize(tokenizer, training_texts(read_victim(["text", "held_out", "finish_reason"])).text)
+    """A bias table from the victim's texts, every token a prefix: one table per "before" source (COUNT_BEFORES) and minimum
+    pair count (MIN_PAIR_COUNTS) -> SPOOFING/count_table_<before>_min<min count>.pt."""
+    tokenizer = transformers.AutoTokenizer.from_pretrained(ATTACKER)
+    model = transformers.AutoModelForCausalLM.from_pretrained(ATTACKER, dtype=torch.float32, device_map="cuda").eval()
+    texts = tokenize(tokenizer, training_texts(read_corpus("victim", ["text", "held_out", "finish_reason"])).text)
     victim = victim_counts(count_followers(texts), model.config.vocab_size)
     unwatermarked = tokenize(tokenizer, unwatermarked_texts())
     print(f"{len(texts)} victim texts, {int(victim.prefix_counts.sum())} counted pairs, {len(victim.prefixes)} prefixes; "
@@ -154,7 +153,7 @@ def main():
     for source, before in befores.items():
         for min_count in MIN_PAIR_COUNTS:
             table = count_table(victim, before, min_count)
-            path = DATA / f"ditto_all_contexts/llama-3.2-1b_lr1e-4_3ep/ews_counts_full_{source}_min{min_count}.pt"
+            path = SPOOFING / f"count_table_{source}_min{min_count}.pt"
             table.save(path)
             print(f"{path.name}: global bias on {(table.d0 > 0).sum()} tokens, local bias on {(table.values > 0).sum()} pairs",
                   flush=True)

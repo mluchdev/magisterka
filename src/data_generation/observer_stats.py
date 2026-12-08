@@ -8,10 +8,10 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).parent.parent))  # flat modules in src/
-from common import DATA
+from common import DATA, RESULTS
 from data.observer_data import OBS_DIR, read_arrays, read_index
 
-OUT = DATA / "figures"
+OUT = DATA / "observer_stats"
 BUCKETS = ["top-1", "2-5", "6-10", "11-20", ">20"]
 QS = (10, 25, 50, 75, 90)
 GAP_BINS = np.linspace(0, 1, 51)
@@ -42,6 +42,7 @@ def text_stats(a):
 def main():
     """Every class saved in OBS_DIR (<class>_index.csv + <class>.npy, human and generators alike), one group per class."""
     OUT.mkdir(parents=True, exist_ok=True)
+    RESULTS.mkdir(exist_ok=True)
     groups = sorted(path.name.removesuffix("_index.csv") for path in OBS_DIR.glob("*_index.csv"))
     idx, arrays = read_index(groups), read_arrays(groups)
     rows, gaps = [], {g: np.zeros(len(GAP_BINS) - 1) for g in groups}
@@ -54,12 +55,12 @@ def main():
     num = df.drop(columns=["text_id", "label"]).groupby("group").agg(["mean", "median"])
     num.columns = ["_".join(c) for c in num.columns]
     num["n_texts"] = df.groupby("group").size()
-    num.to_csv(OUT / "observer_group_means.csv")
+    num.to_csv(RESULTS / "observer_group_means.csv")
     colors = {g: ("black" if g == "human" else plt.cm.tab10(i)) for i, g in enumerate(groups)}
 
     def save(fig, name):
         fig.tight_layout()
-        fig.savefig(OUT / f"observer_{name}.png", dpi=130)
+        fig.savefig(RESULTS / f"observer_{name}.png", dpi=130)
         plt.close(fig)
 
     def dist(ax, col, title, log=False):

@@ -1,3 +1,10 @@
-1. Parafrazowanie synthid.
-2. Dodanie wiekszych modeli do openTouringBench'a. DeepSeekV4.1 Flash, Opus 5.5
-3. Wyslanie datasetu mojego.
+1. Rozbudowanie datasetu.
+    Z Opusem cos;
+        Pt 11.12: start generacji 2000 tekstow Opusem (claude -p bez narzedzi, subskrypcja; przedtem claude setup-token).
+    Z Sonnetem;
+2. Modele probabilistyczne jev, clev.
+3. Cos bardziej sztywne typu matematyka, sztywne w zasadach. 
+4. Modele decyzyjne.
+5. Zero-shot.
+6. Od facebook'a watermarka.
+7. 

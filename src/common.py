@@ -4,6 +4,7 @@ import numpy as np
 
 ROOT = Path(__file__).parent.parent
 DATA = ROOT / "data"
+RESULTS = ROOT / "figures_and_results"  # figures and summary tables, same folder names as DATA
 SPLITS = ["test", "val", "train"]  # OpenTuringBench splits, in processing order
 OBSERVER_MODEL = "nvidia/NVIDIA-Nemotron-3-Nano-4B-FP8"  # local observer / summariser; its tokenizer = Ultra's (same vocabulary, checked)
 WRAP = "Write a news article based on this summary.\n\nSummary: {}"  # observer scoring context and watermark experiment prompt

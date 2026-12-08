@@ -1,0 +1,2 @@
+attack,auroc,tpr_at_1%fpr,tpr_at_0.1%fpr,watermarked_p<0.01,twins_p<0.01,humans_p<0.01,watermarked_median_p,watermarked_surviving,mean_edits
+retranslation_zh,,,,0.1794,,,0.10506029956274587,0.17510624241636702,198.3006

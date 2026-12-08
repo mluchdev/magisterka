@@ -9,7 +9,7 @@ import transformers
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from attack.raid import ATTACKS
 from common import OBSERVER_MODEL, auroc, tpr_at_fpr
-from data.watermark_data import RETRANSLATION, read_watermarked, surviving
+from data.watermark_data import ATTACKED_RESULTS, RETRANSLATION, read_watermarked, surviving
 from detection.attack_texts import OUT, RANDOM_NAMES, STACK_NAMES
 from synthid.watermark import p_values
 
@@ -57,8 +57,9 @@ def main():
     long_watermarked = results[results.watermarked & (results.original_tokens >= MIN_TOKENS)]
     by_temperature = long_watermarked.groupby(["attack", "temperature"], sort=False).p_value.agg(
         detected=lambda p: (p < 0.01).mean(), median_p="median").unstack().sort_index(axis=1)
-    summary.to_csv(OUT / "summary.csv", index=False)
-    by_temperature.to_csv(OUT / "summary_temperature.csv")
+    ATTACKED_RESULTS.mkdir(parents=True, exist_ok=True)
+    summary.to_csv(ATTACKED_RESULTS / "summary.csv", index=False)
+    by_temperature.to_csv(ATTACKED_RESULTS / "summary_temperature.csv")
     with pd.option_context("display.width", 250, "display.max_columns", 20, "display.float_format", "{:.3g}".format):
         print(summary.to_string(index=False), f"\n\nwatermarked texts >= {MIN_TOKENS} tokens, p < 0.01 share and median p:\n", by_temperature)
 

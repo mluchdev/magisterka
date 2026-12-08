@@ -33,7 +33,7 @@ OTB_SPLIT = "test"
 PER_CLASS = 2000  # texts per class to observe
 TOP_K, MAX_TEXT_TOKENS, MAX_SUMMARY_TOKENS, SAVE_EVERY_S, PRINT_EVERY, SEED = 20, 5000, 400, 300, 64, 0
 # local GPU (8 GB): 0.74 is a floor for the KV cache of a 6144-token sequence, 0.80+ runs out of memory for the logits
-GPU_UTIL, BATCHED_TOKENS, MAX_SEQS, CHUNK_TEXTS = 0.74, 256, 4, 8
+GPU_UTIL, BATCHED_TOKENS, MAX_SEQS, CHUNK_TEXTS = 0.85, 256, 4, 8
 NO_THINK = {"enable_thinking": False}
 SUMMARIZE = ("Write a detailed summary (120-180 words) of the following article. Include the key facts: who, what, where, when, names, organizations, places, numbers and dates. Do not copy sentences. Do not add any names, numbers, dates or facts that are not in the article. Reply with the summary only.\n\nArticle:\n{}")
 HEADER = ["text_id", "url", "model", "label", "row_start", "row_end", "truncated", "prompt", "text"]

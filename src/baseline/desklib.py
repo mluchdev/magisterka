@@ -32,7 +32,7 @@ def _load():
 
 
 @torch.no_grad()
-def detect(texts, max_len=768):
+def detect(texts, max_len=1024):
     """P(AI-generated) in 0-1 per text."""
     tok, model, device = _load()
     enc = tok(list(texts), truncation=True, max_length=max_len, padding=True, return_tensors="pt").to(device)

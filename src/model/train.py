@@ -12,7 +12,7 @@ import wandb
 from sklearn.metrics import ConfusionMatrixDisplay, accuracy_score, balanced_accuracy_score, confusion_matrix, recall_score
 
 sys.path.insert(0, str(Path(__file__).parent.parent))  # flat modules in src/
-from common import DATA, auroc, tpr_at_fpr
+from common import DATA, RESULTS, auroc, tpr_at_fpr
 from data.observer_data import TokenDataset
 from model.mamba_detector import MambaDetector
 
@@ -28,7 +28,7 @@ BALANCED = True  # train, val and test: every class cut to the smallest class's 
 CONFIG = dict(classes=CLASSES, d=D, n_layers=N_LAYERS, max_len=MAX_LEN, batch_size=BATCH_SIZE,
               lr=LEARNING_RATE, epochs=EPOCHS, seed=SEED, balanced=BALANCED)
 MODEL_PATH = DATA / "models" / "mamba_detector.pt"
-CONFUSION_MATRIX_PATH = DATA / "figures" / "mamba_detector_confusion_matrix.png"
+CONFUSION_MATRIX_PATH = RESULTS / "mamba_detector_confusion_matrix.png"
 
 
 @torch.no_grad()

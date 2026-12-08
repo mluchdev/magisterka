@@ -11,7 +11,7 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from attack.raid import ATTACKS
 from common import roc
-from data.watermark_data import FIGURES, RETRANSLATION
+from data.watermark_data import WATERMARKED_RESULTS, RETRANSLATION
 from detection.attack_texts import OUT, RANDOM_NAMES, STACK, STACK_NAMES
 
 MIN_FPR = 1e-3  # left edge of the log FPR axis; FPR 0 (no twin above the threshold) is drawn there
@@ -107,15 +107,15 @@ def stacking(results: pd.DataFrame, path: Path, names: list[str], stack_labels: 
 
 
 def main():
-    """ROC figures of OUT/detection.parquet -> FIGURES/roc_*.png."""
-    FIGURES.mkdir(parents=True, exist_ok=True)
+    """ROC figures of OUT/detection.parquet -> WATERMARKED_RESULTS/roc_*.png."""
+    WATERMARKED_RESULTS.mkdir(parents=True, exist_ok=True)
     plt.rcParams.update({"font.family": "sans-serif", "figure.facecolor": "#fcfcfb", "axes.facecolor": "#fcfcfb"})
     results = pd.read_parquet(OUT / "detection.parquet").query("source != 'human'")  # ROC = watermarked vs twins
-    by_temperature(results, FIGURES / "roc_by_temperature.png")
-    by_attack(results, FIGURES / "roc_by_attack.png")
-    stacking(results, FIGURES / "roc_stacking.png", [STACK[0], *STACK_NAMES], FIXED_STACK_LABELS)
-    stacking(results, FIGURES / "roc_stacking_random.png", RANDOM_NAMES, RANDOM_STACK_LABELS)
-    print("wrote", *sorted(FIGURES.glob("roc_*.png")), sep="\n")
+    by_temperature(results, WATERMARKED_RESULTS / "roc_by_temperature.png")
+    by_attack(results, WATERMARKED_RESULTS / "roc_by_attack.png")
+    stacking(results, WATERMARKED_RESULTS / "roc_stacking.png", [STACK[0], *STACK_NAMES], FIXED_STACK_LABELS)
+    stacking(results, WATERMARKED_RESULTS / "roc_stacking_random.png", RANDOM_NAMES, RANDOM_STACK_LABELS)
+    print("wrote", *sorted(WATERMARKED_RESULTS.glob("roc_*.png")), sep="\n")
 
 
 if __name__ == "__main__":
