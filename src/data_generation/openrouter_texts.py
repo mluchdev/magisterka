@@ -1,49 +1,61 @@
 import json
-import random
 import re
+import subprocess
 import sys
 import threading
-from concurrent.futures import ThreadPoolExecutor
-from itertools import count
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import pandas as pd
 import requests
-from openai import APIConnectionError, APIStatusError, OpenAI
+from openai import OpenAI
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from common import DATA
 from data.watermark_data import read_watermarked
 from data_generation.watermarked_texts import MAX_TOKENS, USER, save_shard
 
-MODEL = "openai/gpt-6.2-sol"
-OUT = DATA / "openrouter" / "gpt-6.2-sol"
-# Sol cannot turn thinking off (400 "Reasoning is mandatory"); at "low" it used 0 thinking tokens on a news prompt.
-# Sol ignores temperature (T 1.9 gave the same text as 0.7): the `temperature` column is what was asked, not what was used.
-OPTIONS = {"reasoning": {"effort": "low"}}
-REPLY_TOKENS = MAX_TOKENS + 400  # max_tokens also covers thinking; the batch's cost estimate counts every request at this
-# DeepSeek run: MODEL = "deepseek/deepseek-v4.1-flash-1017", OUT = DATA / "openrouter" / "deepseek-v4.1-flash", BATCH = False,
+DATASET = "news"  # "mt_bench" / "mix" (MT_MODELS, plain OpenRouter) or "news" (the settings from BACKEND on)
+# folder -> (model, OPTIONS)
+MT_MODELS = {"deepseek-v4.1-flash": ("deepseek/deepseek-v4.1-flash-1017",
+                                     {"provider": {"only": ["sail-research/fp4/us"], "allow_fallbacks": False}, "reasoning": {"enabled": False}}),
+             "gpt-6.2-sol": ("openai/gpt-6.2-sol", {"reasoning": {"effort": "low"}})}
+MT_QUESTIONS = DATA / "mt_bench" / "question.jsonl"
+MT_TEMPERATURE = 0.7  # Sol ignores it
+MT_REPLY_TOKENS = 4096
+MIX_PROMPTS = DATA / "openrouter" / "mix_prompts.parquet"  # observer.py, TASK = "mix_prompts"
+# mix_prompts kind -> instruction; words = the summarised text's word count
+MIX_INSTRUCTIONS = {"opus": "Write a section of a machine learning research paper based on this summary. About {words} words. Reply with the text only, without a title.\n\nSummary: {summary}",
+                    "human_topic": "Write a text based on this summary. About {words} words. Reply with the text only, without a title.\n\nSummary: {summary}"}
+BACKEND = "claude_cli"  # "claude_cli" (subscription), "batch" (OpenRouter, half price) or "requests" (OpenRouter)
+MODEL = "claude-opus-5-5"
+OUT = DATA / "openrouter" / "claude-opus-5-5"
+OPTIONS = {"reasoning": {"effort": "medium"}}  # OpenRouter only; Opus' thinking cannot be turned off
+REPLY_TOKENS = 4096  # OpenRouter only; includes thinking
+# Opus on the subscription: BACKEND = "claude_cli", MODEL = "claude-opus-5-5"
+# Sol run: BACKEND = "batch", MODEL = "openai/gpt-6.2-sol", OUT = DATA / "openrouter" / "gpt-6.2-sol", N_TEXTS = 10_000,
+# OPTIONS = {"reasoning": {"effort": "low"}} (thinking cannot be turned off), REPLY_TOKENS = MAX_TOKENS + 400
+# DeepSeek run: BACKEND = "requests", MODEL = "deepseek/deepseek-v4.1-flash-1017", OUT = DATA / "openrouter" / "deepseek-v4.1-flash",
 # OPTIONS = {"provider": {"only": ["sail-research/fp4/us"], "allow_fallbacks": False}, "reasoning": {"enabled": False}},
-# REPLY_TOKENS = MAX_TOKENS
-BATCH = True  # OpenRouter's batch API: half price, one batch of BATCH_TEXTS articles at a time; False = WORKERS requests at once
-N_TEXTS = 10_000  # the pairs 0 .. N_TEXTS-1 of data/watermarked_news: same urls, prompts and temperatures as Nemotron's texts
-WORKERS = 16
-SHARD_TEXTS = 64  # without BATCH
-BATCH_TEXTS = 512  # with BATCH: one batch = one shard
+# REPLY_TOKENS = MAX_TOKENS, N_TEXTS = 10_000, WORKERS = 16
+# The `temperature` column is not what was used for Opus (no such setting) and Sol (ignores it).
+CLI_OPTIONS = ["--model", MODEL, "--effort", "medium", "--tools", "", "--strict-mcp-config", "--setting-sources", "",
+               "--no-session-persistence", "--output-format", "stream-json", "--verbose"]
+CLI_FOLDER = Path("/tmp/workspace")  # empty working directory (Claude Code tells the model its path)
+CLI_FINISH = {"end_turn": "stop", "max_tokens": "length"}  # CLI stop_reason -> OpenRouter finish_reason
+SESSION_SHARE = 0.8  # pause at this share of the account's 5-hour limit until it resets
+N_TEXTS = 2377  # the pairs 0 .. N_TEXTS-1 of data/watermarked_news: same urls, prompts and temperatures as Nemotron's texts
+WORKERS = 4
+SHARD_TEXTS = 64  # without "batch"
+BATCH_TEXTS = 512  # with "batch": one batch = one shard
 POLL_SECONDS = 30
 PENDING = OUT / "pending_batches.json"  # submitted batches not yet saved: a new run collects them instead of paying again
-REWRITE_SHARE = 0.2  # share of pairs whose saved text is the model's rewrite of its own article (OTB task E3)
-# OTB's self-rewriting prompt (La Cava et al. App. B, Fig. 2)
-REWRITE_SYSTEM = ("You are an expert in rewriting text. You are given a text and you are required to rewrite it in a more human way. Make it a bit more creative. You are allowed to change the structure, style, and tone of the text, as well as the words. You are required to ensure that the original meaning is preserved.")
-REWRITE_USER = "Please, rewrite the following text in a more coherent and human-alike way: {text}"
 
 stop = threading.Event()
+resume_at = 0.0  # epoch seconds: no new `claude -p` call before this
 key = re.search(r'OPENROUTER_API_KEY="?([^"\s]+)', (Path.home() / ".zshrc").read_text())[1]
-client = OpenAI(base_url="https://openrouter.ai/api/v1", api_key=key, timeout=600, max_retries=0)  # complete() retries itself
-
-
-class OutOfCredits(Exception):
-    pass
+client = OpenAI(base_url="https://openrouter.ai/api/v1", api_key=key, timeout=600, max_retries=0)
 
 
 def pause(seconds: float):
@@ -52,138 +64,221 @@ def pause(seconds: float):
         raise KeyboardInterrupt
 
 
-def wait_before_retry(attempt: int, what: str, problem: str, longest: float):
-    wait = min(2 * 1.5 ** attempt, longest) * random.uniform(0.5, 1.5)
-    print(f"{what}: {problem}, try {attempt + 1} failed, waiting {wait:.0f} s", flush=True)
-    pause(wait)
-
-
-def news_messages(pair) -> list[dict]:
-    """OTB's news prompt, no system message."""
-    return [{"role": "user", "content": USER.format(title=pair.title, category=pair.category, date=pair.date)}]
-
-
-def rewrite_messages(text: str) -> list[dict]:
-    return [{"role": "system", "content": REWRITE_SYSTEM}, {"role": "user", "content": REWRITE_USER.format(text=text)}]
-
-
-def is_rewritten(prompt_id: int) -> bool:
-    # own seed string: random.Random(prompt_id) already drew the pair's key and temperature
-    return random.Random(f"rewrite {prompt_id}").random() < REWRITE_SHARE
+def news_prompt(pair) -> str:
+    """OTB's news prompt."""
+    return USER.format(title=pair.title, category=pair.category, date=pair.date)
 
 
 def content(reply: dict) -> str:
-    return reply["choices"][0]["message"]["content"] or ""
+    return reply["choices"][0]["message"]["content"]
 
 
 def usable(reply: dict) -> bool:
-    return reply["choices"][0]["finish_reason"] in ("stop", "length") and content(reply).strip() != ""
+    return reply["choices"][0]["finish_reason"] in ("stop", "length") and bool(content(reply))
 
 
-def row(pair, first: dict, reply: dict) -> dict:
-    """first: the reply to the news prompt; reply: the rewrite of it, or `first` again for a pair that is not rewritten
-    (chat completions as dicts)."""
+def row(pair, reply: dict) -> dict:
     return {"text_id": f"{OUT.name}_{pair.prompt_id}", "prompt_id": pair.prompt_id, "url": pair.url, "split": pair.split, "title": pair.title,
             "category": pair.category, "date": pair.date, "temperature": pair.temperature, "model": MODEL,
-            "rewritten": is_rewritten(pair.prompt_id), "text": content(reply), "finish_reason": reply["choices"][0]["finish_reason"],
+            "text": content(reply), "finish_reason": reply["choices"][0]["finish_reason"],
             "completion_tokens": reply["usage"]["completion_tokens"],
-            "reasoning_tokens": reply["usage"]["completion_tokens_details"]["reasoning_tokens"],
-            "first_text": content(first), "first_finish_reason": first["choices"][0]["finish_reason"]}
+            "reasoning_tokens": reply["usage"]["completion_tokens_details"]["reasoning_tokens"]}
 
 
 def save(rows: list[dict]):
     save_shard(rows, OUT, len(list(OUT.glob("shard_*.parquet"))))
 
 
-# ---- one request at a time (BATCH = False) ----
+# ---- one request at a time (BACKEND = "claude_cli" or "requests") ----
 
-def complete(messages: list[dict], temperature: float, prompt_id: int) -> dict:
-    for attempt in count():
-        try:
-            reply = client.chat.completions.create(model=MODEL, messages=messages, max_tokens=REPLY_TOKENS, temperature=temperature,
-                                                   extra_body=OPTIONS).model_dump()
-            assert usable(reply)
-            return reply
-        except (APIStatusError, APIConnectionError, AssertionError, TypeError, IndexError) as error:  # OpenRouter sends errors also inside a 200
-            wait_before_retry(attempt, f"pair {prompt_id}", f"{type(error).__name__} {str(error)[:200]}", longest=30)
+def wait_for_session():
+    while time.time() < resume_at:  # wall clock in short steps: also right after the computer was suspended
+        pause(30)
+
+
+def watch_session(window: dict):
+    """window: the CLI's report on the 5-hour limit. Sets resume_at when SESSION_SHARE of it is used."""
+    global resume_at
+    if window["utilization"] >= SESSION_SHARE and window["resetsAt"] > resume_at:
+        resume_at = window["resetsAt"]
+        print(f"{window['utilization']:.0%} of the 5-hour limit used, pausing until {time.strftime('%H:%M', time.localtime(resume_at))}", flush=True)
+
+
+def ask_claude(prompt: str) -> dict:
+    """One `claude -p` call. Returns its answer as an OpenRouter chat completion."""
+    wait_for_session()
+    process = subprocess.run(["claude", "-p", *CLI_OPTIONS, "--system-prompt", ""], input=prompt,
+                             cwd=CLI_FOLDER, capture_output=True, text=True, timeout=600)
+    if process.returncode != 0:
+        raise RuntimeError(f"claude -p failed: {process.stdout} {process.stderr}")
+    events = [json.loads(line) for line in process.stdout.splitlines()]
+    limits = [event["rate_limit_info"] for event in events if event["type"] == "rate_limit_event"]
+    watch_session(limits[-1]["unifiedWindows"]["five_hour"])
+    answer = events[-1]
+    if answer["is_error"] or list(answer["modelUsage"]) != [MODEL]:  # a fallback model may have answered
+        raise RuntimeError(f"claude -p: {answer}")
+    usage = answer["usage"]
+    return {"choices": [{"message": {"content": answer["result"]}, "finish_reason": CLI_FINISH[answer["stop_reason"]]}],
+            "usage": {"completion_tokens": usage["output_tokens"],
+                      "completion_tokens_details": {"reasoning_tokens": usage["output_tokens_details"]["thinking_tokens"]}}}
+
+
+def ask_openrouter(prompt: str, temperature: float) -> dict:
+    return client.chat.completions.create(model=MODEL, messages=[{"role": "user", "content": prompt}], max_tokens=REPLY_TOKENS,
+                                          temperature=temperature, extra_body=OPTIONS).model_dump()
 
 
 def request(pair) -> dict:
-    """One article for one database pair, at the pair's temperature; for a rewritten pair the model then rewrites it (E3)."""
-    first = complete(news_messages(pair), pair.temperature, pair.prompt_id)
-    reply = complete(rewrite_messages(content(first)), pair.temperature, pair.prompt_id) if is_rewritten(pair.prompt_id) else first
-    return row(pair, first, reply)
+    """One article for one database pair."""
+    prompt = news_prompt(pair)
+    reply = ask_claude(prompt) if BACKEND == "claude_cli" else ask_openrouter(prompt, pair.temperature)
+    if not usable(reply):
+        raise RuntimeError(f"unusable reply: {reply}")
+    return row(pair, reply)
 
 
 def generate_one_by_one(pairs: pd.DataFrame, n_done: int):
-    """WORKERS requests at once, saved in order every SHARD_TEXTS texts. Ctrl+C saves the texts finished in order."""
+    """WORKERS requests at once, saved every SHARD_TEXTS finished texts. A failed pair is printed and skipped; Ctrl+C saves the finished texts."""
     pool = ThreadPoolExecutor(WORKERS)
     rows, saved, tokens = [], 0, 0
     try:
-        for finished in pool.map(request, pairs.itertuples()):  # all queued at once, results come back in order
+        futures = {pool.submit(request, pair): pair.prompt_id for pair in pairs.itertuples()}
+        for future in as_completed(futures):
+            try:
+                finished = future.result()
+            except Exception as error:
+                print(f"pair {futures[future]} failed: {error!r}", flush=True)
+                continue
             rows.append(finished)
             tokens += finished["completion_tokens"]
             if len(rows) == SHARD_TEXTS:
                 save(rows)
                 saved, rows = saved + len(rows), []
                 print(f"{n_done + saved}/{n_done + len(pairs)} saved, mean {tokens / saved:.0f} tokens per text", flush=True)
-    except KeyboardInterrupt:
-        stop.set()
-        print("Ctrl+C: saving the texts finished in order, the rest are dropped", flush=True)
     finally:
+        stop.set()  # workers that are waiting quit
         pool.shutdown(wait=False, cancel_futures=True)
-    if rows:
-        save(rows)
+        if rows:
+            save(rows)
     print(f"{saved + len(rows)} texts saved in this run", flush=True)
 
 
-# ---- batch API (BATCH = True) ----
+# ---- MT-Bench (DATASET = "mt_bench") ----
 
-def api(method: str, path: str, **kwargs) -> requests.Response:
-    """One call to OpenRouter's API; retries connection errors, 429 and 5xx, returns every other answer."""
-    for attempt in count():
+def ask_mt_question(model: str, options: dict, name: str, question: dict) -> list[dict]:
+    """Both turns of one question as one conversation -> one row per answer."""
+    messages, rows = [], []
+    for turn, prompt in enumerate(question["turns"]):
+        messages.append({"role": "user", "content": prompt})
+        reply = client.chat.completions.create(model=model, messages=messages, max_tokens=MT_REPLY_TOKENS,
+                                               temperature=MT_TEMPERATURE, extra_body=options).model_dump()
+        if not usable(reply):
+            raise RuntimeError(f"unusable reply: {reply}")
+        messages.append({"role": "assistant", "content": content(reply)})
+        prompt_id = question["question_id"] * 10 + turn
+        rows.append({"text_id": f"{name}_mt_bench_{prompt_id}", "prompt_id": prompt_id, "url": f"mt_bench/{question['question_id']}",
+                     "category": question["category"], "model": model, "text": content(reply),
+                     "finish_reason": reply["choices"][0]["finish_reason"]})
+    return rows
+
+
+def generate_mt_bench():
+    """MT-Bench answers of every MT_MODELS model -> data/openrouter/<name>_mt_bench; a failed question is printed and skipped."""
+    questions = [json.loads(line) for line in MT_QUESTIONS.read_text().splitlines()]
+    for name, (model, options) in MT_MODELS.items():
+        out = DATA / "openrouter" / f"{name}_mt_bench"
+        out.mkdir(parents=True, exist_ok=True)
+        shards = sorted(out.glob("shard_*.parquet"))
+        done = set(pd.read_parquet(shards, columns=["url"]).url) if shards else set()
+        todo = [question for question in questions if f"mt_bench/{question['question_id']}" not in done]
+        print(f"{name}: {len(done)} questions done, {len(todo)} to generate", flush=True)
+        pool, rows = ThreadPoolExecutor(WORKERS), []
         try:
-            response = requests.request(method, f"https://openrouter.ai/api/v1/{path}", headers={"Authorization": f"Bearer {key}"},
-                                        timeout=120, **kwargs)
-            if response.status_code != 429 and response.status_code < 500:
-                return response
-            problem = f"{response.status_code} {response.text[:200]}"
-        except requests.RequestException as error:
-            problem = f"{type(error).__name__} {str(error)[:200]}"
-        wait_before_retry(attempt, f"{method} {path}", problem, longest=60)
+            futures = {pool.submit(ask_mt_question, model, options, name, question): question["question_id"] for question in todo}
+            for future in as_completed(futures):
+                try:
+                    rows += future.result()
+                except Exception as error:
+                    print(f"question {futures[future]} failed: {error!r}", flush=True)
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+            if rows:
+                save_shard(rows, out, len(shards))
+            print(f"{name}: {len(rows)} answers saved", flush=True)
 
 
-def submit(conversations: dict[int, tuple[list[dict], float]]) -> str:
-    """conversations: prompt_id -> (messages, temperature). Returns the batch id.
-    OpenRouter checks the batch's cost estimate (every request at REPLY_TOKENS) against the balance: 402 = OutOfCredits."""
-    batch_requests = [{"custom_id": str(prompt_id), "body": {"model": MODEL, "messages": messages, "max_tokens": REPLY_TOKENS,
-                                                        "temperature": temperature, **OPTIONS}}
-                      for prompt_id, (messages, temperature) in conversations.items()]
+# ---- mix database (DATASET = "mix") ----
+
+def ask_mix(model: str, options: dict, name: str, prompt_row) -> dict:
+    """One text written from the summary of one mix database text (same url, so it lands in the same val/test part)."""
+    prompt = MIX_INSTRUCTIONS[prompt_row.kind].format(words=prompt_row.words, summary=prompt_row.summary)
+    reply = client.chat.completions.create(model=model, messages=[{"role": "user", "content": prompt}], max_tokens=MT_REPLY_TOKENS,
+                                           temperature=MT_TEMPERATURE, extra_body=options).model_dump()
+    if not usable(reply):
+        raise RuntimeError(f"unusable reply: {reply}")
+    return {"text_id": f"{name}_mix_{prompt_row.id}", "id": prompt_row.id, "url": prompt_row.url, "kind": prompt_row.kind,
+            "source": prompt_row.source, "model": model, "prompt": prompt, "text": content(reply),
+            "finish_reason": reply["choices"][0]["finish_reason"], "completion_tokens": reply["usage"]["completion_tokens"]}
+
+
+def generate_mix():
+    """A text per MIX_PROMPTS row from every MT_MODELS model -> data/openrouter/<name>_mix, saved every SHARD_TEXTS texts;
+    a failed prompt is printed and skipped (rerun to retry)."""
+    prompts = pd.read_parquet(MIX_PROMPTS)
+    for name, (model, options) in MT_MODELS.items():
+        out = DATA / "openrouter" / f"{name}_mix"
+        out.mkdir(parents=True, exist_ok=True)
+        shards = sorted(out.glob("shard_*.parquet"))
+        done = set(pd.read_parquet(shards, columns=["id"]).id) if shards else set()
+        todo = prompts[~prompts.id.isin(done)]
+        print(f"{name}: {len(done)} texts done, {len(todo)} to generate", flush=True)
+        pool, rows, n_shards = ThreadPoolExecutor(WORKERS), [], len(shards)
+        try:
+            futures = {pool.submit(ask_mix, model, options, name, prompt_row): prompt_row.id for prompt_row in todo.itertuples()}
+            for future in as_completed(futures):
+                try:
+                    rows.append(future.result())
+                except Exception as error:
+                    print(f"{name} {futures[future]} failed: {error!r}", flush=True)
+                    continue
+                if len(rows) == SHARD_TEXTS:
+                    save_shard(rows, out, n_shards)
+                    n_shards, rows = n_shards + 1, []
+                    print(f"{name}: shard {n_shards} saved", flush=True)
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+            if rows:
+                save_shard(rows, out, n_shards)
+            print(f"{name}: run finished", flush=True)
+
+
+# ---- batch API (BACKEND = "batch") ----
+
+def api(method: str, path: str, **kwargs) -> dict:
+    response = requests.request(method, f"https://openrouter.ai/api/v1/{path}", headers={"Authorization": f"Bearer {key}"}, timeout=120, **kwargs)
+    if not response.ok:
+        raise RuntimeError(f"{method} {path}: {response.status_code} {response.text}")
+    return response.json()
+
+
+def submit(pairs: list) -> str:
+    """Returns the batch id."""
+    batch_requests = [{"custom_id": str(pair.prompt_id),
+                       "body": {"model": MODEL, "messages": [{"role": "user", "content": news_prompt(pair)}], "max_tokens": REPLY_TOKENS,
+                                "temperature": pair.temperature, **OPTIONS}}
+                      for pair in pairs]
     # endpoint and model must come before requests: OpenRouter streams the body
-    response = api("POST", "batches", json={"endpoint": "/v1/chat/completions", "model": MODEL, "requests": batch_requests})
-    if response.status_code == 402:
-        raise OutOfCredits(response.text[:300])
-    response.raise_for_status()
-    return response.json()["id"]
+    return api("POST", "batches", json={"endpoint": "/v1/chat/completions", "model": MODEL, "requests": batch_requests})["id"]
 
 
 def collect(batch_id: str) -> dict[int, dict]:
-    """Waits until the batch ends. Returns prompt_id -> chat completion of every request that came back with text; failed
-    requests are printed and left out (their pairs are made again by a later batch)."""
-    while True:
-        response = api("GET", f"batches/{batch_id}")
-        if response.status_code == 402:  # finished, but the results are withheld until its cost is paid
-            raise OutOfCredits(response.text[:300])
-        if response.status_code == 404:  # seen for a few seconds right after submitting
-            print(f"batch {batch_id}: not visible yet", flush=True)
-        else:
-            response.raise_for_status()
-            batch = response.json()
-            counts = batch["request_counts"]
-            print(f"batch {batch_id}: {batch['status']}, {counts['completed']} done, {counts['failed']} failed of {counts['total']}", flush=True)
-            if batch["status"] in ("completed", "failed", "cancelled", "expired"):
-                break
-        pause(POLL_SECONDS)
+    """Waits until the batch ends. Returns prompt_id -> chat completion of every request that came back with text."""
+    status = ""
+    while status not in ("completed", "failed", "cancelled", "expired"):
+        pause(POLL_SECONDS)  # before the first look too: a new batch is not visible for a few seconds
+        batch = api("GET", f"batches/{batch_id}")
+        status, counts = batch["status"], batch["request_counts"]
+        print(f"batch {batch_id}: {status}, {counts['completed']} done, {counts['failed']} failed of {counts['total']}", flush=True)
     if batch["error"]:
         print(f"batch {batch_id}: {batch['error']['message']}", flush=True)
     if batch["usage"]:
@@ -202,72 +297,49 @@ def write_pending(pending: list[dict]):
     PENDING.with_suffix(".tmp").rename(PENDING)
 
 
-def finish(pending: list[dict], pairs: dict[int, tuple]) -> list[dict]:
-    """pending[0] = {"first": batch id of the news prompts, "rewrite": batch id of the rewrites (once submitted), "prompt_ids"}.
-    Collects the first batch, submits (recorded in PENDING) and collects the rewrites of the pairs that are rewritten.
-    Returns the finished rows; a rewritten pair whose rewrite failed is left out. OutOfCredits for the rewrites leaves the
-    entry in PENDING without "rewrite": the next run collects the first batch again and submits only the rewrites."""
-    entry = pending[0]
-    firsts = collect(entry["first"])
-    wanted = [prompt_id for prompt_id in firsts if is_rewritten(prompt_id)]
-    rewrites = {}
-    if wanted:
-        if "rewrite" not in entry:
-            entry["rewrite"] = submit({prompt_id: (rewrite_messages(content(firsts[prompt_id])), pairs[prompt_id].temperature)
-                                       for prompt_id in wanted})
-            write_pending(pending)
-        rewrites = collect(entry["rewrite"])
-    return [row(pairs[prompt_id], first, rewrites.get(prompt_id, first)) for prompt_id, first in firsts.items()
-            if not is_rewritten(prompt_id) or prompt_id in rewrites]
-
-
 def generate_in_batches(pairs: pd.DataFrame, n_done: int):
-    """One batch of BATCH_TEXTS news prompts at a time (plus one batch of its rewrites) -> one shard, until every pair is done or
-    the credits run out (the batch is halved after a 402, down to one text). Ctrl+C keeps the submitted batches in PENDING."""
+    """One batch of BATCH_TEXTS news prompts at a time -> one shard. Failed pairs are printed;
+    an API error or Ctrl+C ends the run; submitted batches stay in PENDING and the next run collects them."""
     pending = json.loads(PENDING.read_text()) if PENDING.exists() else []
     waiting = {prompt_id for entry in pending for prompt_id in entry["prompt_ids"]}
     by_id = {pair.prompt_id: pair for pair in pairs.itertuples()}
     todo = [prompt_id for prompt_id in by_id if prompt_id not in waiting]
-    size, saved = BATCH_TEXTS, 0
-    try:
-        while pending or todo:
-            if not pending:
-                chunk = todo[:size]
-                try:
-                    batch_id = submit({prompt_id: (news_messages(by_id[prompt_id]), by_id[prompt_id].temperature) for prompt_id in chunk})
-                except OutOfCredits as error:
-                    if size == 1:
-                        print(f"out of credits: {error}", flush=True)
-                        break
-                    size //= 2
-                    print(f"402 for the batch's cost estimate, trying {size} texts", flush=True)
-                    continue
-                todo = todo[size:]
-                pending.append({"first": batch_id, "prompt_ids": chunk})
-                write_pending(pending)
-            rows = finish(pending, by_id)
-            if rows:
-                save(rows)
-            pending.pop(0)
+    saved = 0
+    while pending or todo:
+        if not pending:
+            chunk, todo = todo[:BATCH_TEXTS], todo[BATCH_TEXTS:]
+            batch_id = submit([by_id[prompt_id] for prompt_id in chunk])
+            pending.append({"batch_id": batch_id, "prompt_ids": chunk})
             write_pending(pending)
-            saved += len(rows)
-            print(f"{n_done + saved}/{n_done + len(pairs)} saved", flush=True)
-    except KeyboardInterrupt:
-        print(f"Ctrl+C: {len(pending)} submitted batches stay in {PENDING.name}, the next run collects them", flush=True)
-    except OutOfCredits as error:
-        print(f"out of credits (submitted batches stay in {PENDING.name}, the next run collects them): {error}", flush=True)
-    print(f"{saved} texts saved in this run", flush=True)
+        replies = collect(pending[0]["batch_id"])
+        rows = [row(by_id[prompt_id], reply) for prompt_id, reply in replies.items()]
+        if rows:
+            save(rows)
+        entry = pending.pop(0)
+        write_pending(pending)
+        saved += len(rows)
+        print(f"{n_done + saved}/{n_done + len(pairs)} saved", flush=True)
+        failed = set(entry["prompt_ids"]) - {finished["prompt_id"] for finished in rows}
+        if failed:
+            print(f"failed pairs (the next run makes them again): {sorted(failed)}", flush=True)
 
 
 def main():
-    """Generate the texts of every pair not yet in OUT."""
+    """Generate the texts of every MT-Bench question, mix prompt or news pair not yet saved."""
+    if DATASET == "mt_bench":
+        generate_mt_bench()
+        return
+    if DATASET == "mix":
+        generate_mix()
+        return
     OUT.mkdir(parents=True, exist_ok=True)
+    CLI_FOLDER.mkdir(exist_ok=True)
     shards = sorted(OUT.glob("shard_*.parquet"))
     done = set(pd.read_parquet(shards, columns=["prompt_id"]).prompt_id) if shards else set()
     pairs = read_watermarked(["prompt_id", "source", "url", "split", "title", "category", "date", "temperature"])
     pairs = pairs[(pairs.source == "watermarked") & (pairs.prompt_id < N_TEXTS) & ~pairs.prompt_id.isin(done)].sort_values("prompt_id")
     print(f"{len(done)} texts done, {len(pairs)} to generate", flush=True)
-    if BATCH:
+    if BACKEND == "batch":
         generate_in_batches(pairs, len(done))
     else:
         generate_one_by_one(pairs, len(done))

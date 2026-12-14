@@ -16,7 +16,7 @@ from common import DATA, RESULTS, auroc, tpr_at_fpr
 from data.observer_data import TokenDataset
 from model.mamba_detector import MambaDetector
 
-CLASSES = ["human", "DeepSeek", "Sol"]  # data/model_classification/<class>.* from observer.py
+CLASSES = ["human", "DeepSeek", "Sol", "Opus"]  # data/model_classification/<class>.* from observer.py
 D = 64
 N_LAYERS = 2
 MAX_LEN = 1024
@@ -24,7 +24,7 @@ BATCH_SIZE = 16
 LEARNING_RATE = 1e-3
 EPOCHS = 15
 SEED = 0
-BALANCED = True  # train, val and test: every class cut to the smallest class's size in that part, drawn once (seed 0)
+BALANCED = True  # train news texts: every class cut to the smallest class's size, drawn once (seed 0); val/test (mix) are never cut
 CONFIG = dict(classes=CLASSES, d=D, n_layers=N_LAYERS, max_len=MAX_LEN, batch_size=BATCH_SIZE,
               lr=LEARNING_RATE, epochs=EPOCHS, seed=SEED, balanced=BALANCED)
 MODEL_PATH = DATA / "models" / "mamba_detector.pt"
@@ -53,6 +53,8 @@ def metrics(log_probs, classes, groups):
     recalls = recall_score(classes, predicted, labels=range(len(groups)), average=None, zero_division=np.nan)
     aurocs = {}  # same score; a generator's texts vs the human texts only, human = all machine texts vs human (pooled)
     for index, name in enumerate(groups):
+        if not (classes == index).any():  # Opus has no texts in the topics set
+            continue
         machine = is_machine if index == human else classes == index
         pair = machine | (classes == human)
         aurocs[f"auroc/{name}"] = auroc(machine[pair].astype(int), machine_score[pair])
@@ -64,6 +66,12 @@ def metrics(log_probs, classes, groups):
                 tpr_at_1fpr=tpr_at_fpr(is_machine.astype(int), machine_score),
                 **{f"recall/{name}": recall for name, recall in zip(groups, recalls)},
                 **aurocs)
+
+
+def metrics_per_data(log_probs, classes, data, groups):
+    """{"mix": metrics of all texts, "papers" / "topics": of that part of the mix database}."""
+    rows = {"mix": np.ones(len(data), bool), "papers": data == "papers", "topics": data == "topics"}
+    return {name: metrics(log_probs[keep], classes[keep], groups) for name, keep in rows.items()}
 
 
 def main():
@@ -89,18 +97,22 @@ def main():
                 wandb.log({"train/loss": loss.item()}, step=step)
         for part in ["val"] + ["test"] * (ep == EPOCHS - 1):
             log_probs, classes = predict(model, data[part])
-            m = metrics(log_probs, classes, groups)
-            wandb.log({f"{part}/{k}": v for k, v in m.items()}, step=step)
-            print(part, ep + 1, {k: round(float(v), 4) for k, v in m.items()}, flush=True)
+            for name, m in metrics_per_data(log_probs, classes, data[part].dataset.data, groups).items():
+                prefix = part if name == "mix" else f"{part}_{name}"
+                wandb.log({f"{prefix}/{k}": v for k, v in m.items()}, step=step)
+                print(prefix, ep + 1, {k: round(float(v), 4) for k, v in m.items()}, flush=True)
         torch.save(dict(state_dict=model.state_dict(), config=CONFIG, groups=groups, epoch=ep + 1), MODEL_PATH)
     predicted = log_probs.argmax(1)  # test set after the last epoch
+    for name in ["papers", "topics"]:
+        rows = data["test"].dataset.data == name
+        counts = confusion_matrix(classes[rows], predicted[rows], labels=range(len(groups)))
+        print(f"{name} test confusion matrix (rows = true class, columns = predicted):")
+        print(pd.DataFrame(counts, index=groups, columns=groups).to_string())
     counts = confusion_matrix(classes, predicted, labels=range(len(groups)))
-    print("test confusion matrix (rows = true class, columns = predicted):")
-    print(pd.DataFrame(counts, index=groups, columns=groups).to_string())
     CONFUSION_MATRIX_PATH.parent.mkdir(parents=True, exist_ok=True)
     display = ConfusionMatrixDisplay(counts, display_labels=groups)
     display.plot(cmap="Blues", colorbar=False)
-    display.ax_.set(title="Test set, last epoch", xlabel="predicted class", ylabel="true class")
+    display.ax_.set(title="Mix test set, last epoch", xlabel="predicted class", ylabel="true class")
     display.figure_.tight_layout()
     display.figure_.savefig(CONFUSION_MATRIX_PATH, dpi=130)
     plt.close(display.figure_)

@@ -22,18 +22,23 @@ from vllm import LLM, SamplingParams
 
 sys.path.insert(0, str(Path(__file__).parent.parent))  # flat modules in src/
 from common import DATA, OBSERVER_MODEL, WRAP
-from data_generation.openturingbench import load_openrouter, load_otb
+from data_generation.openturingbench import load_mix, load_mix_generated, load_mt_bench, load_openrouter, load_otb
 
 csv.field_size_limit(sys.maxsize)
+TASK = "observe"  # "observe" (MODELS_TO_OBSERVE) or "mix_prompts" (summaries of the mix texts -> MIX_PROMPTS, for openrouter_texts.py)
+MIX_PROMPTS = DATA / "openrouter" / "mix_prompts.parquet"
 OUT = DATA / "model_classification"  # one file set per class: <class>.npy, <class>_index.csv, <class>_meta.json
-# options: "human" (OTB's scraped HuffPost texts), "OTB_models" (OTB's 7 open generators mixed), "DeepSeek", "Sol" (OPENROUTER)
-MODELS_TO_OBSERVE = ["human", "DeepSeek", "Sol"]
-OPENROUTER = {"DeepSeek": "deepseek-v4.1-flash", "Sol": "gpt-6.2-sol"}  # class -> data/openrouter/<name>
+# options: "human" (OTB's scraped HuffPost texts), "OTB_models" (OTB's 7 open generators mixed), "DeepSeek", "Sol", "Opus" (OPENROUTER)
+# "<class>_mt_bench" = the MT-Bench answers of an OPENROUTER class (all of them, PER_CLASS does not apply)
+# "<class>_mix" = the mix database texts (load_mix) of human / Opus, or DeepSeek / Sol texts written from their summaries (all)
+MODELS_TO_OBSERVE = ["human", "DeepSeek", "Sol", "DeepSeek_mt_bench", "Sol_mt_bench", "Opus",
+                     "human_mix", "Opus_mix", "DeepSeek_mix", "Sol_mix"]
+OPENROUTER = {"DeepSeek": "deepseek-v4.1-flash", "Sol": "gpt-6.2-sol", "Opus": "claude-opus-5-5"}  # class -> data/openrouter/<name>
 OTB_SPLIT = "test"
-PER_CLASS = 2000  # texts per class to observe
+PER_CLASS = 2400  # texts per class to observe
 TOP_K, MAX_TEXT_TOKENS, MAX_SUMMARY_TOKENS, SAVE_EVERY_S, PRINT_EVERY, SEED = 20, 5000, 400, 300, 64, 0
-# local GPU (8 GB): 0.74 is a floor for the KV cache of a 6144-token sequence, 0.80+ runs out of memory for the logits
-GPU_UTIL, BATCHED_TOKENS, MAX_SEQS, CHUNK_TEXTS = 0.85, 256, 4, 8
+# local GPU (8 GB; desktop + Firefox take ~0.8 GiB): 0.74 is a floor for the KV cache of a 6144-token sequence; 0.83+ runs out of memory
+GPU_UTIL, BATCHED_TOKENS, MAX_SEQS, CHUNK_TEXTS = 0.78, 256, 4, 8
 NO_THINK = {"enable_thinking": False}
 SUMMARIZE = ("Write a detailed summary (120-180 words) of the following article. Include the key facts: who, what, where, when, names, organizations, places, numbers and dates. Do not copy sentences. Do not add any names, numbers, dates or facts that are not in the article. Reply with the summary only.\n\nArticle:\n{}")
 HEADER = ["text_id", "url", "model", "label", "row_start", "row_end", "truncated", "prompt", "text"]
@@ -171,22 +176,51 @@ def run(name, rows, observer):
 def class_rows(name):
     """[(text_id, url, text, label, model)] of one class of MODELS_TO_OBSERVE: its first PER_CLASS texts in a fixed random
     order, so a larger PER_CLASS only adds texts after the saved ones."""
-    if name in OPENROUTER:
+    if name.endswith("_mt_bench"):
+        items = load_mt_bench(OPENROUTER[name.removesuffix("_mt_bench")])
+        return [(f"{name}_{n}", *item) for n, item in enumerate(items)]
+    if name in ("human_mix", "Opus_mix"):
+        mix = load_mix()
+        texts = mix[mix.kind != "opus"] if name == "human_mix" else mix[mix.kind == "opus"]
+        label, model = (0, "human") if name == "human_mix" else (1, "claude-opus-5-5")
+        return [(f"{name}_{n}", row.url, row.text, label, model) for n, row in enumerate(texts.itertuples())]
+    if name.endswith("_mix"):
+        items = load_mix_generated(OPENROUTER[name.removesuffix("_mix")])
+        return [(f"{name}_{n}", *item) for n, item in enumerate(items)]
+    if name in OPENROUTER:  # all generated texts up to PER_CLASS (a few prompts can fail for good, e.g. Opus' content filter)
         items = load_openrouter(OPENROUTER[name])  # prompt_ids are already a random order of the urls
         rows = [(f"{name}_{n}", *item) for n, item in enumerate(items)]
-    else:
-        items = load_otb(OTB_SPLIT)
-        order = random.Random(SEED).sample(range(len(items)), len(items))
-        rows = [(f"{OTB_SPLIT}_{n}", *items[o]) for n, o in enumerate(order)]
-        want_human = {"human": True, "OTB_models": False}[name]
-        rows = [row for row in rows if (row[4] == "human") == want_human]
+        return rows[:PER_CLASS]
+    items = load_otb(OTB_SPLIT)
+    order = random.Random(SEED).sample(range(len(items)), len(items))
+    rows = [(f"{OTB_SPLIT}_{n}", *items[o]) for n, o in enumerate(order)]
+    want_human = {"human": True, "OTB_models": False}[name]
+    rows = [row for row in rows if (row[4] == "human") == want_human]
     assert len(rows) >= PER_CLASS, f"only {len(rows)} {name} texts, {PER_CLASS} wanted"
     return rows[:PER_CLASS]
 
 
+def summarize_mix(observer):
+    """Reversed prompts: greedy summaries of the mix database's Opus sections and human topic texts -> MIX_PROMPTS
+    (+ words = the summarised text's word count)."""
+    mix = load_mix()
+    texts = mix[mix.kind != "human_section"].reset_index(drop=True)
+    summaries = []
+    for start in range(0, len(texts), PRINT_EVERY):
+        summaries += observer.summarize(texts.text[start:start + PRINT_EVERY].tolist())
+        print(f"{len(summaries)}/{len(texts)} summaries", flush=True)
+    prompts = texts[["id", "url", "kind", "source"]].assign(summary=summaries, words=texts.text.str.split().str.len())
+    prompts.to_parquet(MIX_PROMPTS)
+    print(MIX_PROMPTS)
+
+
 def main():
-    """Every class of MODELS_TO_OBSERVE -> OUT/<class>.* (resumes where the saved files end)."""
+    """TASK "observe": every class of MODELS_TO_OBSERVE -> OUT/<class>.* (resumes where the saved files end);
+    "mix_prompts": summarize_mix."""
     observer = Observer()
+    if TASK == "mix_prompts":
+        summarize_mix(observer)
+        return
     for name in MODELS_TO_OBSERVE:
         run(name, class_rows(name), observer)
 

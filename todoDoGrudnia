@@ -1,10 +1,20 @@
 1. Rozbudowanie datasetu.
-    Z Opusem cos;
+    Z Opusem cos;                                   -> Robimy to i dla nowych danych tez
         Pt 11.12: start generacji 2000 tekstow Opusem (claude -p bez narzedzi, subskrypcja; przedtem claude setup-token).
     Z Sonnetem;
-2. Modele probabilistyczne jev, clev.
-3. Cos bardziej sztywne typu matematyka, sztywne w zasadach. 
-4. Modele decyzyjne.
-5. Zero-shot.
-6. Od facebook'a watermarka.
-7. 
+2. Modele probabilistyczne (decyzyjne) jev, clev.   -> Ogarniete chyba. 
+3. Cos bardziej sztywne typu matematyka, sztywne w zasadach.        -> Cos tam powinno byc z MTB
+4. Zero-shot.                                       -> Jestem ale bez pretrainingu
+5. Od facebook'a watermarka. [TODO]
+
+
+1. Dostosowanie modolu System-One;
+2. Fine-tuning
+3. Zrobienie czesci detekyjnej.
+4. Z zero-shota do Sytem-One wrzucic input. 
+5. Czyli adversarial teraz tych tekstow;
+6. Zmodyfikowany algorytm fingerprintingu. 
+7. Model fuzji hybrydowy (decyzyjny i probabilityczny).
+8. TextSeal2 pogenerowac teksty niech to bedzie nasza baza.
+9. Jak zaatakowac teksty - pozbyc sie fingerprintu. 
+10. Zeby byly mniej wykrywalne przez LLMy; bierzemy tekst czlowieka i robimy tak zeby wygladal na LLM. Pozbyc sie fingerprintingu. 

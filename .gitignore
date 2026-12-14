@@ -4,7 +4,7 @@ __pycache__/
 build/
 dist/
 wheels/
-data/
+/data/
 
 
 # LaTeX build artifacts
@@ -31,3 +31,6 @@ articles/*/
 wandb/
 *.md
 !README.md
+
+src/model/kev/
+todoDoGrudnia

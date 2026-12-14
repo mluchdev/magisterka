@@ -10,8 +10,8 @@ from common import RESULTS, auroc, roc, tpr_at_fpr
 from model.train import CLASSES
 
 NAME = "desklib"
-TITLE = "desklib on the Mamba test texts (human vs DeepSeek / Sol)"
-COLORS = {"human": "#2a78d6", "DeepSeek": "#eb6834", "Sol": "#2f9e6e"}
+TITLE = "desklib on the mix test texts (human vs DeepSeek / Sol / Opus)"
+COLORS = {"human": "#2a78d6", "DeepSeek": "#eb6834", "Sol": "#2f9e6e", "Opus": "#8a5cc7"}
 INK, MUTED, GRID = "#1a1a19", "#6b6a64", "#e4e3de"
 
 plt.rcParams.update({
