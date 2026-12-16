@@ -7,10 +7,11 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).parent.parent))  # flat modules in src/
 from baseline.eval_desklib import THRESHOLD, test_scores
 from common import RESULTS, auroc, roc, tpr_at_fpr
+from data.observer_data import eval_sets
 from model.train import CLASSES
 
 NAME = "desklib"
-TITLE = "desklib on the mix test texts (human vs DeepSeek / Sol / Opus)"
+TITLE = "desklib on the mix test texts (human vs DeepSeek / Sol / Opus full-paper chunks)"
 COLORS = {"human": "#2a78d6", "DeepSeek": "#eb6834", "Sol": "#2f9e6e", "Opus": "#8a5cc7"}
 INK, MUTED, GRID = "#1a1a19", "#6b6a64", "#e4e3de"
 
@@ -85,7 +86,7 @@ def plot_scores(scores):
 
 
 if __name__ == "__main__":
-    scores = test_scores()
+    scores = eval_sets(test_scores())["mix"]
     RESULTS.mkdir(exist_ok=True)
     plot_roc(scores)
     plot_confusion(scores)

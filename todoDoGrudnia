@@ -7,14 +7,13 @@
 4. Zero-shot.                                       -> Jestem ale bez pretrainingu
 5. Od facebook'a watermarka. [TODO]
 
-
-1. Dostosowanie modolu System-One;
-2. Fine-tuning
-3. Zrobienie czesci detekyjnej.
-4. Z zero-shota do Sytem-One wrzucic input. 
-5. Czyli adversarial teraz tych tekstow;
-6. Zmodyfikowany algorytm fingerprintingu. 
-7. Model fuzji hybrydowy (decyzyjny i probabilityczny).
-8. TextSeal2 pogenerowac teksty niech to bedzie nasza baza.
-9. Jak zaatakowac teksty - pozbyc sie fingerprintu. 
-10. Zeby byly mniej wykrywalne przez LLMy; bierzemy tekst czlowieka i robimy tak zeby wygladal na LLM. Pozbyc sie fingerprintingu. 
+Do 21.12:
+1. Build a length-matched dataset: truncate human texts to match, and check with a length-only baseline (about 0.5 AUC). [DONE]
+2. Rerun Kev on the matched data. This decides what adapting System-One means. [DONE]
+3. Fine-tune and build the detection part. ???
+4. Adapt System-One and feed it the zero-shot input.
+5. Run adversarial attacks that remove the fingerprint.
+6. Build the hybrid fusion model (decision and probabilistic).
+7. Modify the fingerprinting algorithm.
+8. Make human text look like LLM text.
+9. Generate TextSeal2 texts.

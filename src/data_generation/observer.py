@@ -31,7 +31,7 @@ OUT = DATA / "model_classification"  # one file set per class: <class>.npy, <cla
 # options: "human" (OTB's scraped HuffPost texts), "OTB_models" (OTB's 7 open generators mixed), "DeepSeek", "Sol", "Opus" (OPENROUTER)
 # "<class>_mt_bench" = the MT-Bench answers of an OPENROUTER class (all of them, PER_CLASS does not apply)
 # "<class>_mix" = the mix database texts (load_mix) of human / Opus, or DeepSeek / Sol texts written from their summaries (all)
-MODELS_TO_OBSERVE = ["human", "DeepSeek", "Sol", "DeepSeek_mt_bench", "Sol_mt_bench", "Opus",
+MODELS_TO_OBSERVE = ["human", "DeepSeek", "Sol", "DeepSeek_mt_bench", "Sol_mt_bench", "Opus_mt_bench", "Opus",
                      "human_mix", "Opus_mix", "DeepSeek_mix", "Sol_mix"]
 OPENROUTER = {"DeepSeek": "deepseek-v4.1-flash", "Sol": "gpt-6.2-sol", "Opus": "claude-opus-5-5"}  # class -> data/openrouter/<name>
 OTB_SPLIT = "test"
@@ -181,7 +181,8 @@ def class_rows(name):
         return [(f"{name}_{n}", *item) for n, item in enumerate(items)]
     if name in ("human_mix", "Opus_mix"):
         mix = load_mix()
-        texts = mix[mix.kind != "opus"] if name == "human_mix" else mix[mix.kind == "opus"]
+        is_human = mix.kind.str.startswith("human")
+        texts = mix[is_human] if name == "human_mix" else mix[~is_human]  # Opus: sections, then full-paper windows
         label, model = (0, "human") if name == "human_mix" else (1, "claude-opus-5-5")
         return [(f"{name}_{n}", row.url, row.text, label, model) for n, row in enumerate(texts.itertuples())]
     if name.endswith("_mix"):

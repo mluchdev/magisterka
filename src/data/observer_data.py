@@ -8,7 +8,7 @@ from torch.utils.data import DataLoader, Dataset
 from common import DATA
 
 OBS_DIR = DATA / "model_classification"  # observer.py output: <class>.npy, <class>_index.csv per class
-MT_BENCH_CLASSES = ["DeepSeek", "Sol"]  # classes with <class>_mt_bench files, used in train only
+MT_BENCH_CLASSES = ["DeepSeek", "Sol", "Opus"]  # classes with <class>_mt_bench files, used in train only
 MIX = "_mix"  # every class has <class>_mix files (mix database): val and test only
 
 
@@ -51,15 +51,24 @@ def select_texts(index, part=None, balanced=False):
 
 
 def data_names(texts):
-    """Per text from its url: "papers" / "topics" (mix database), "mt_bench" or "otb" (news)."""
+    """Per text from its url: "papers" / "topics" / "fullpaper" (mix database), "mt_bench" or "otb" (news)."""
     urls = texts.url.str
-    return np.select([urls.startswith("mix/papers/"), urls.startswith("mix/topics/"), urls.startswith("mt_bench/")],
-                     ["papers", "topics", "mt_bench"], "otb")
+    return np.select([urls.startswith("mix/papers/"), urls.startswith("mix/topics/"), urls.startswith("mix/fullpaper/"),
+                      urls.startswith("mt_bench/")], ["papers", "topics", "fullpaper", "mt_bench"], "otb")
+
+
+def eval_masks(data, groups):
+    """{set name: bool mask} over texts with data names `data` and classes `groups` (arrays). Opus = full-paper chunks:
+    "papers" = ML-paper texts, "rest" = the other topics (no Opus), "mix" = both; "mix_sections" = "mix" with the Opus
+    paper sections instead of the chunks."""
+    papers = ((data == "papers") & (groups != "Opus")) | (data == "fullpaper")
+    rest = data == "topics"
+    return {"papers": papers, "rest": rest, "mix": papers | rest, "mix_sections": data != "fullpaper"}
 
 
 def eval_sets(texts):
-    """{"mix": all texts, "papers": ..., "topics": ...}; topics has no Opus texts. Needs `data`."""
-    return {"mix": texts, "papers": texts[texts.data == "papers"], "topics": texts[texts.data == "topics"]}
+    """eval_masks applied to a DataFrame with `data` and `group`."""
+    return {name: texts[mask] for name, mask in eval_masks(texts.data.to_numpy(), texts.group.to_numpy()).items()}
 
 
 def collate(batch):

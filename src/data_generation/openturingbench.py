@@ -2,10 +2,12 @@ import html
 import json
 import re
 import sys
+import unicodedata
 from pathlib import Path
 
 import pandas as pd
 from datasets import load_dataset
+from transformers import AutoTokenizer
 
 sys.path.insert(0, str(Path(__file__).parent.parent))  # flat modules in src/
 from common import DATA
@@ -139,6 +141,30 @@ MIX_ID = "woog/open-text-detector-mix-a"
 MIX_OPUS = "anthropic/claude-opus-5-5"
 N_MIX = 400  # Opus paper sections, and human texts of the other topics
 PER_TOPIC = 13  # human texts drawn per topic (32 topics, 416 texts) before the N_MIX of them
+CHUNK_TOKENIZER = "Qwen/Qwen3.5-0.8B-Base"  # Kev's; most tokens per character of the detectors' tokenizers
+MIN_CHUNK_TOKENS, MAX_CHUNK_TOKENS = 450, 500  # length of the human paper sections (5-95%: 456-499 tokens)
+PER_PAPER = 6  # Opus full-paper chunks drawn per paper (74 papers) before the N_MIX of them
+SENTENCE_START = re.compile(r"[A-Z0-9\"(\[]")
+REFERENCES_HEADING = re.compile(r"^#+\s*(references|bibliography)\s*$", re.I)
+SENTENCE_BREAK = re.compile(r"(?:(?<=[.!?])|(?<=[.!?][\"')\]]))(\s+)(?=[A-Z0-9\"(\[])")
+TABLE_LINE = re.compile(r"^[^\n]*\|[^\n]*\|[^\n]*\n?|^[ \t]*```.*\n?", re.M)  # markdown table rows, code fences
+MATH_DELIMITER = re.compile(r"\\[()\[\]]|\$")
+LATEX_ARGUMENT = re.compile(r"\\[a-zA-Z]+\{([^{}]*)\}")  # \mathbf{x} -> x
+LATEX_COMMAND = re.compile(r"\\([a-zA-Z]+)")
+LATEX_SYMBOL = re.compile(r"\\[^a-zA-Z]")  # \; \, \{ \# ...
+LATEX_SYMBOLS = {"quad": " ", "qquad": " ", "geq": "≥", "ge": "≥", "leq": "≤", "le": "≤", "neq": "≠", "in": "∈", "times": "×",
+                 "cdot": "·", "infty": "∞", "approx": "≈", "sim": "∼", "to": "→", "rightarrow": "→", "mid": "|", "ldots": "...",
+                 "cdots": "...", "sum": "∑", "prod": "∏", "partial": "∂", "nabla": "∇", "sqrt": "√", "forall": "∀", "propto": "∝", "pm": "±", "left": "", "right": "",
+                 "dots": "...", "top": "T", "star": "*", "ast": "*", "ell": "ℓ", "varepsilon": "ε", "varphi": "φ", "lVert": "‖",
+                 "rVert": "‖", "Vert": "‖", "lvert": "|", "rvert": "|", "vert": "|", "langle": "⟨", "rangle": "⟩", "circ": "∘",
+                 "dagger": "†", "otimes": "⊗", "oplus": "⊕", "odot": "⊙", "square": "□", "leftarrow": "←", "uparrow": "↑",
+                 "downarrow": "↓", "mapsto": "↦", "Rightarrow": "⇒", "subseteq": "⊆", "subset": "⊂", "cup": "∪", "cap": "∩",
+                 "wedge": "∧", "vee": "∨", "lceil": "⌈", "rceil": "⌉", "lfloor": "⌊", "rfloor": "⌋", "perp": "⊥", "int": "∫",
+                 "setminus": "∖", "emptyset": "∅", "neg": "¬", "equiv": "≡", "gg": "≫", "ll": "≪",
+                 **dict.fromkeys(["big", "Big", "bigl", "bigr", "Bigl", "Bigr", "hat", "widehat", "tilde", "widetilde", "bar",
+                                  "overline", "check", "boldsymbol", "operatorname", "mathsf", "mathfrak", "mathcal", "mathbb",
+                                  "mathbf", "mathrm", "text", "displaystyle", "limits", "begin", "end", "underbrace"], "")}
+NUMBERED_HEADING = re.compile(r"^(#+[ \t]*)?(Appendix [A-Z]\.?|([A-Z]\.)?\d+(\.\d+)*\.?)[ \t]+[^!?\n]{1,80}$\n?", re.M)  # "## 4. Method", "A.2 Proof", "Appendix A. Tasks"
 CHAT_SOURCES = {"ubuntu_irc"}  # one message per line, no sentence punctuation: left as they are
 WRAP_LINE_CHARS, WRAP_SHARE, WRAP_MIN_LINES = 100, 0.9, 5  # hard-wrapped = at least 90% of >= 5 lines are <= 100 characters
 # a window starting with a lowercase letter, punctuation, a backslash (LaTeX) or "(lowercase": dropped up to the first
@@ -185,11 +211,81 @@ def mix_human_text(text: str, source: str) -> str:
     return whole_sentences(plain_text(unwrap(text)))
 
 
+def latex_command(match) -> str:
+    """\\alpha / \\Delta -> the Greek letter, \\geq -> its symbol (LATEX_SYMBOLS), any other command -> its name."""
+    name = match[1]
+    case = "CAPITAL" if name[0].isupper() else "SMALL"
+    try:
+        return unicodedata.lookup(f"GREEK {case} LETTER {name.upper()}")
+    except KeyError:
+        return LATEX_SYMBOLS.get(name, name)
+
+
+def plain_math(text: str) -> str:
+    """Full-paper windows only: markdown tables and numbered heading lines dropped, LaTeX math written out as plain text
+    (q_{t-1} -> q t-1), like the PDF-extracted human sections."""
+    text = MATH_DELIMITER.sub("", NUMBERED_HEADING.sub("", TABLE_LINE.sub("", text)))
+    while LATEX_ARGUMENT.search(text):
+        text = LATEX_ARGUMENT.sub(r"\1", text)
+    text = LATEX_SYMBOL.sub(" ", LATEX_COMMAND.sub(latex_command, text))
+    return re.sub(r"[_^{}]", " ", text)
+
+
+def gap_free_runs(paper: pd.DataFrame) -> list[str]:
+    """paper = one paper's windows sorted by offset; neighbours are joined where no text is missing between them, the
+    reference list (from its heading to the next heading) is dropped and splits the run."""
+    runs, end, in_references = [""], -1, False
+    for offset, text in zip(paper.offset, paper.text):
+        if offset != end:
+            runs.append("")
+        end = offset + len(text)
+        for line in text.splitlines(keepends=True):
+            if line.startswith("#"):
+                if REFERENCES_HEADING.match(line) or in_references:
+                    runs.append("")
+                in_references = bool(REFERENCES_HEADING.match(line))
+            if not in_references:
+                runs[-1] += line
+    return [run for run in runs if run.strip()]
+
+
+def token_chunks(text: str, tokenizer) -> list[str]:
+    """Whole sentences packed greedily into chunks of MIN_CHUNK_TOKENS..MAX_CHUNK_TOKENS tokens."""
+    count = lambda chunk: len(tokenizer(chunk, add_special_tokens=False).input_ids)
+    pieces = SENTENCE_BREAK.split(text)  # sentence, whitespace, sentence, ...
+    first = next((n for n in range(0, len(pieces), 2) if SENTENCE_START.match(pieces[n])), len(pieces))
+    chunks, current = [], ""
+    for sentence, space in zip(pieces[first::2], pieces[first + 1::2] + [""]):
+        if current and count(current + sentence) > MAX_CHUNK_TOKENS:
+            chunks.append(current.strip())
+            current = ""
+        current += sentence + space
+    chunks.append(current.strip())
+    return [chunk for chunk in chunks if MIN_CHUNK_TOKENS <= count(chunk) <= MAX_CHUNK_TOKENS]
+
+
+def load_fullpaper_chunks() -> pd.DataFrame:
+    """Opus-written full papers: gap-free runs of windows, cleaned, cut into token_chunks; PER_PAPER per paper, then N_MIX."""
+    data = pd.concat([load_dataset(MIX_ID, split=split).to_pandas() for split in ("stage1", "stage2")]).drop_duplicates("id")
+    windows = data[(data.dataset == "claude_fp") & (data.generator == MIX_OPUS) & (data.label == "ai")]
+    windows = windows.assign(offset=windows.id.str.extract(r"/w(\d+)")[0].astype(int)).sort_values(["group", "offset"])
+    tokenizer = AutoTokenizer.from_pretrained(CHUNK_TOKENIZER)
+    rows = []
+    for group, paper in windows.groupby("group"):
+        runs = [whole_sentences(plain_text(unwrap(plain_math(run)))) for run in gap_free_runs(paper)]
+        chunks = [chunk for run in runs for chunk in token_chunks(run, tokenizer)]
+        rows += [{"id": f"{group}/chunk{n}", "group": group, "source": paper.source.iloc[0], "text": chunk}
+                 for n, chunk in enumerate(chunks)]
+    chunks = pd.DataFrame(rows)
+    return chunks.sample(frac=1, random_state=0).groupby("group").head(PER_PAPER).sample(N_MIX, random_state=0)
+
+
 def load_mix():
     """Our selection of the mix database (seed 0), DataFrame id, url, kind, source, text:
     kind "opus" = N_MIX Opus ML-paper sections (one per paper), "human_section" = the human section each one stands for
     (same url "mix/papers/<group>"), both unwrap + plain_text + whole_sentences (windows end mid-sentence); "human_topic" = N_MIX human texts of the non-paper topics
-    (url "mix/topics/<group>"), mix_human_text."""
+    (url "mix/topics/<group>"), mix_human_text; "opus_fullpaper" = N_MIX chunks of Opus-written full papers (load_fullpaper_chunks
+    per paper, url "mix/fullpaper/<group>"), plain_math, then as the sections."""
     columns = ["id", "dataset", "kind", "label", "generator", "group", "source", "text"]
     data = pd.concat([load_dataset(MIX_ID, split=split).select_columns(columns).to_pandas() for split in ("stage1", "stage2")])
     data = data.sort_values("id").drop_duplicates("id").rename(columns={"kind": "mix_kind"})
@@ -202,11 +298,15 @@ def load_mix():
     topics = data[data.dataset == "human"].drop_duplicates("group")
     topics = topics.groupby("source").sample(PER_TOPIC, random_state=0).sample(N_MIX, random_state=0)
 
+    fullpaper = load_fullpaper_chunks()
+
     parts = [opus.assign(kind="opus", url="mix/papers/" + opus.group),
              human_section.assign(kind="human_section", url="mix/papers/" + human_section.group),
-             topics.assign(kind="human_topic", url="mix/topics/" + topics.group)]
+             topics.assign(kind="human_topic", url="mix/topics/" + topics.group),
+             fullpaper.assign(kind="opus_fullpaper", url="mix/fullpaper/" + fullpaper.group)]
     mix = pd.concat(parts, ignore_index=True)[["id", "url", "kind", "source", "text"]]
-    texts = [mix_human_text(text, source) if kind == "human_topic" else whole_sentences(plain_text(unwrap(text)))
+    texts = [mix_human_text(text, source) if kind == "human_topic"
+             else text if kind == "opus_fullpaper" else whole_sentences(plain_text(unwrap(text)))
              for text, source, kind in zip(mix.text, mix.source, mix.kind)]
     return mix.assign(text=texts)
 

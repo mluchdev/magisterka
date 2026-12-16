@@ -13,7 +13,7 @@ from sklearn.metrics import ConfusionMatrixDisplay, accuracy_score, balanced_acc
 
 sys.path.insert(0, str(Path(__file__).parent.parent))  # flat modules in src/
 from common import DATA, RESULTS, auroc, tpr_at_fpr
-from data.observer_data import TokenDataset
+from data.observer_data import TokenDataset, eval_masks
 from model.mamba_detector import MambaDetector
 
 CLASSES = ["human", "DeepSeek", "Sol", "Opus"]  # data/model_classification/<class>.* from observer.py
@@ -69,9 +69,9 @@ def metrics(log_probs, classes, groups):
 
 
 def metrics_per_data(log_probs, classes, data, groups):
-    """{"mix": metrics of all texts, "papers" / "topics": of that part of the mix database}."""
-    rows = {"mix": np.ones(len(data), bool), "papers": data == "papers", "topics": data == "topics"}
-    return {name: metrics(log_probs[keep], classes[keep], groups) for name, keep in rows.items()}
+    """{eval set (eval_masks): its metrics}."""
+    masks = eval_masks(data, np.array(groups)[classes])
+    return {name: metrics(log_probs[keep], classes[keep], groups) for name, keep in masks.items()}
 
 
 def main():
@@ -103,12 +103,12 @@ def main():
                 print(prefix, ep + 1, {k: round(float(v), 4) for k, v in m.items()}, flush=True)
         torch.save(dict(state_dict=model.state_dict(), config=CONFIG, groups=groups, epoch=ep + 1), MODEL_PATH)
     predicted = log_probs.argmax(1)  # test set after the last epoch
-    for name in ["papers", "topics"]:
-        rows = data["test"].dataset.data == name
+    for name, rows in eval_masks(data["test"].dataset.data, np.array(groups)[classes]).items():
         counts = confusion_matrix(classes[rows], predicted[rows], labels=range(len(groups)))
         print(f"{name} test confusion matrix (rows = true class, columns = predicted):")
         print(pd.DataFrame(counts, index=groups, columns=groups).to_string())
-    counts = confusion_matrix(classes, predicted, labels=range(len(groups)))
+    mix = eval_masks(data["test"].dataset.data, np.array(groups)[classes])["mix"]
+    counts = confusion_matrix(classes[mix], predicted[mix], labels=range(len(groups)))
     CONFUSION_MATRIX_PATH.parent.mkdir(parents=True, exist_ok=True)
     display = ConfusionMatrixDisplay(counts, display_labels=groups)
     display.plot(cmap="Blues", colorbar=False)
@@ -116,7 +116,7 @@ def main():
     display.figure_.tight_layout()
     display.figure_.savefig(CONFUSION_MATRIX_PATH, dpi=130)
     plt.close(display.figure_)
-    wandb.log({"test/confusion_matrix": wandb.plot.confusion_matrix(y_true=classes.tolist(), preds=predicted.tolist(),
+    wandb.log({"test/confusion_matrix": wandb.plot.confusion_matrix(y_true=classes[mix].tolist(), preds=predicted[mix].tolist(),
                                                                     class_names=groups)}, step=step)
     wandb.finish()
 
